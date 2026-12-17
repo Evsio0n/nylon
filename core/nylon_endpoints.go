@@ -31,14 +31,15 @@ func (n *Nylon) Probe(node state.NodeId, ep *state.NylonEndpoint) error {
 	if err != nil {
 		return err
 	}
-	err = n.SendNylon(ping, nep, peer)
-	if err != nil {
-		return err
-	}
-
 	n.PingBuf.Set(token, EpPing{
 		TimeSent: time.Now(),
 	}, ttlcache.DefaultTTL)
+	err = n.SendNylon(ping, nep, peer)
+	if err != nil {
+		n.PingBuf.Delete(token)
+		return err
+	}
+
 	return nil
 }
 
@@ -47,12 +48,11 @@ func handleProbe(n *Nylon, pkt *protocol.Ny_Probe, endpoint conn.Endpoint, peer 
 	if pkt.ResponseToken == nil {
 		// ping
 		// build pong response
-		res := pkt
-		token := rand.Uint64()
-		res.ResponseToken = &token
+		token := pkt.Token
+		res := &protocol.Ny_Probe{Token: token, ResponseToken: &token}
 
 		// send pong
-		err := n.SendNylon(&protocol.Ny{Type: &protocol.Ny_ProbeOp{ProbeOp: pkt}}, endpoint, peer)
+		err := n.SendNylon(&protocol.Ny{Type: &protocol.Ny_ProbeOp{ProbeOp: res}}, endpoint, peer)
 		if err != nil {
 			n.env.Log.Error("Failed to send nylon packet to node", "node", node, "error", err)
 			return
@@ -87,10 +87,12 @@ func handleProbePing(s *state.State, node state.NodeId, ep conn.Endpoint) {
 				// refresh wireguard ep
 				dep.WgEndpoint = ep
 
-				if !dep.IsActive() {
+				wasInactive := !dep.IsActive()
+				dep.Renew()
+				if wasInactive {
+					ComputeRoutes(s.RouterState, r)
 					r.UpdateNeighbour(node)
 				}
-				dep.Renew()
 
 				if state.DBG_log_probe {
 					s.Log.Debug("probe from", "addr", ap.String())
@@ -105,7 +107,7 @@ func handleProbePing(s *state.State, node state.NodeId, ep conn.Endpoint) {
 			newEp := state.NewEndpoint(state.NewDynamicEndpoint(ep.DstIPPort().String()), true, ep)
 			newEp.Renew()
 			neigh.Eps = append(neigh.Eps, newEp)
-			// push route update to improve convergence time
+			ComputeRoutes(s.RouterState, r)
 			r.UpdateNeighbour(node)
 			return
 		}

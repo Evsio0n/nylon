@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"time"
 
 	"github.com/encodeous/nylon/state"
 	"github.com/goccy/go-yaml"
@@ -16,6 +17,10 @@ import (
 
 // fetches and unbundles central config from url
 func FetchConfig(repoStr string, key state.NyPublicKey) (*state.CentralCfg, error) {
+	return fetchConfig(repoStr, key, 30*time.Second)
+}
+
+func fetchConfig(repoStr string, key state.NyPublicKey, timeout time.Duration) (*state.CentralCfg, error) {
 	repo, err := url.Parse(repoStr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse repo URL %s: %w", repoStr, err)
@@ -30,7 +35,8 @@ func FetchConfig(repoStr string, key state.NyPublicKey) (*state.CentralCfg, erro
 		cfgBody = file
 	} else if repo.Scheme == "http" || repo.Scheme == "https" {
 		client := &http.Client{
-			Transport: &http.Transport{
+			Timeout: timeout,
+			Transport: &http.Transport{DisableKeepAlives: true,
 				DialContext: func(ctx context.Context, network string, addr string) (conn net.Conn, err error) {
 					host, port, err := net.SplitHostPort(addr)
 					if err != nil {

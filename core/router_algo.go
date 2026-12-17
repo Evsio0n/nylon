@@ -331,11 +331,18 @@ func HandleNeighbourUpdate(s *state.RouterState, r Router, neighId state.NodeId,
 		selRoute, hasSelected := s.Routes[adv.Source.Prefix]
 		isSelected := hasSelected && selRoute.Nh == neighId
 		if !checkFeasibility(s, adv) {
-			isMoreOptimal := hasSelected && ShouldSwitch(selRoute, state.SelRoute{
+			candidate := state.SelRoute{
 				PubRoute: adv,
 				Nh:       neighId,
 				ExpireAt: time.Time{},
-			})
+			}
+			bestEp := n.BestEndpoint()
+			if bestEp != nil {
+				candidate.Metric = AddMetric(candidate.Metric, AddMetric(bestEp.Metric(), state.HopCost))
+			} else {
+				candidate.Metric = state.INF
+			}
+			isMoreOptimal := hasSelected && ShouldSwitch(selRoute, candidate)
 			if isSelected {
 				// 3.8.2.2.  Dealing with Unfeasible Updates
 				//   In order to keep routes from spuriously expiring because they have
@@ -548,7 +555,18 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 				newTable[prefix] = newRoute
 			} else {
 				// check if we should switch to this route
-				if ShouldSwitch(oldRoute, newRoute) && !isHeldRoute(s, oldRoute) {
+				// Apply hysteresis only to the previous winner, independent of scan order.
+				prev, selected := s.Routes[prefix]
+				better := newRoute.Metric <= oldRoute.Metric
+				if selected && prev.Metric != state.INF && oldRoute.Nh != newRoute.Nh {
+					switch prev.Nh {
+					case oldRoute.Nh:
+						better = ShouldSwitch(oldRoute, newRoute)
+					case newRoute.Nh:
+						better = !ShouldSwitch(newRoute, oldRoute)
+					}
+				}
+				if better && !isHeldRoute(s, oldRoute) {
 					newTable[prefix] = newRoute
 				}
 			}
@@ -657,11 +675,9 @@ func SolveStarvation(router *state.RouterState, r Router) {
 }
 
 func ShouldSwitch(curRoute state.SelRoute, newRoute state.SelRoute) bool {
-	// TODO: Investigate stable routing heuristics
-	curMetric := float64(curRoute.Metric)
-	newMetric := float64(newRoute.Metric)
-	if newMetric > curMetric {
+	// Require a 1.1x cost ratio, without rounding or overflow.
+	if newRoute.Metric >= curRoute.Metric {
 		return false
 	}
-	return true
+	return curRoute.Metric == state.INF || uint64(newRoute.Metric)*11 <= uint64(curRoute.Metric)*10
 }

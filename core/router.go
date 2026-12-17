@@ -6,6 +6,7 @@ import (
 
 	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/gaissmai/bart"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	//"errors"
@@ -71,23 +72,11 @@ func (r *NylonRouter) BroadcastSendRouteUpdate(advRoute state.PubRoute) {
 func (r *NylonRouter) RequestSeqno(neigh state.NodeId, src state.Source, seqno uint16, hopCnt uint8) {
 	nio := r.GetNeighIO(neigh)
 	old := nio.SeqnoDedup.Get(src)
-	maxSeq := seqno
-	if old != nil {
-		maxSeq = max(seqno, old.Value())
-		if SeqnoGe(old.Value(), seqno) {
-			return // we have already sent such a request before
-		}
+	if old != nil && SeqnoGe(old.Value(), seqno) {
+		return
 	}
-	nio.SeqnoDedup.Set(src, maxSeq, ttlcache.DefaultTTL)
-	req, ok := nio.SeqnoReq[src]
-	if !ok || seqno < req.V1 {
-		req = state.Pair[uint16, uint8]{V1: seqno, V2: hopCnt}
-	} else {
-		if hopCnt > req.V2 {
-			req.V2 = hopCnt
-		}
-	}
-	nio.SeqnoReq[src] = req
+	nio.SeqnoDedup.Set(src, seqno, ttlcache.DefaultTTL)
+	nio.SeqnoReq[src] = state.Pair[uint16, uint8]{V1: seqno, V2: hopCnt}
 }
 
 func (r *NylonRouter) BroadcastRequestSeqno(src state.Source, seqno uint16, hopCnt uint8) {
@@ -367,45 +356,10 @@ func flushIO(s *state.State) error {
 		if best != nil && best.IsActive() {
 			peer := n.Device.LookupPeer(device.NoisePublicKey(n.env.GetNode(neigh.Id).PubKey))
 			for {
-				bundle := &protocol.TransportBundle{}
-				tLength := 0
-
-				// we can coalesce messages, but we need to make sure we don't fragment our UDP packet
-
-				for seqR, _ := range nio.SeqnoReq {
-					prefixBytes, _ := seqR.Prefix.MarshalBinary()
-					req := &protocol.Ny{Type: &protocol.Ny_SeqnoRequestOp{
-						SeqnoRequestOp: &protocol.Ny_SeqnoRequest{
-							RouterId: string(seqR.NodeId),
-							Prefix:   prefixBytes,
-							Seqno:    uint32(nio.SeqnoReq[seqR].V1),
-							HopCount: uint32(nio.SeqnoReq[seqR].V2),
-						},
-					}}
-					if tLength+proto.Size(req) >= state.SafeMTU {
-						goto send
-					}
-					delete(nio.SeqnoReq, seqR)
-					bundle.Packets = append(bundle.Packets, req)
-					tLength += proto.Size(req)
-				}
-
-				for id, update := range nio.Updates {
-					req := &protocol.Ny{Type: &protocol.Ny_RouteOp{
-						RouteOp: update,
-					}}
-					if tLength+proto.Size(req) >= state.SafeMTU {
-						goto send
-					}
-					delete(nio.Updates, id)
-					bundle.Packets = append(bundle.Packets, req)
-					tLength += proto.Size(req)
-				}
-
-				if tLength == 0 {
+				bundle := nio.nextBundle(state.SafeMTU)
+				if len(bundle.Packets) == 0 {
 					break
 				}
-			send:
 				err := n.SendNylonBundle(bundle, nil, peer)
 				if err != nil {
 					return err
@@ -414,4 +368,58 @@ func flushIO(s *state.State) error {
 		}
 	}
 	return nil
+}
+
+func (nio *IOPending) nextBundle(mtu int) *protocol.TransportBundle {
+	bundle := &protocol.TransportBundle{}
+	size := 0
+	// Always dequeue at least one message, even if it needs fragmentation.
+	appendPacket := func(req *protocol.Ny) bool {
+		n := proto.Size(req)
+		wireSize := 1 + protowire.SizeBytes(n) // repeated field 1
+		if size > 0 && size+wireSize > mtu {
+			return false
+		}
+		size += wireSize
+		bundle.Packets = append(bundle.Packets, req)
+		return true
+	}
+
+	// we can coalesce messages, but we need to make sure we don't fragment our UDP packet
+
+	for seqR := range nio.SeqnoReq {
+		prefixBytes, _ := seqR.Prefix.MarshalBinary()
+		req := &protocol.Ny{Type: &protocol.Ny_SeqnoRequestOp{
+			SeqnoRequestOp: &protocol.Ny_SeqnoRequest{
+				RouterId: string(seqR.NodeId),
+				Prefix:   prefixBytes,
+				Seqno:    uint32(nio.SeqnoReq[seqR].V1),
+				HopCount: uint32(nio.SeqnoReq[seqR].V2),
+			},
+		}}
+		if !appendPacket(req) {
+			return bundle
+		}
+		delete(nio.SeqnoReq, seqR)
+	}
+
+	for id, update := range nio.Updates {
+		req := &protocol.Ny{Type: &protocol.Ny_RouteOp{
+			RouteOp: update,
+		}}
+		if !appendPacket(req) {
+			return bundle
+		}
+		delete(nio.Updates, id)
+	}
+
+	for prefix := range nio.Acks {
+		b, _ := prefix.MarshalBinary()
+		req := &protocol.Ny{Type: &protocol.Ny_AckRetractOp{AckRetractOp: &protocol.Ny_AckRetract{Prefix: b}}}
+		if !appendPacket(req) {
+			return bundle
+		}
+		delete(nio.Acks, prefix)
+	}
+	return bundle
 }

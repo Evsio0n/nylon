@@ -14,6 +14,10 @@ import (
 
 func TestOptimalConvergence(t *testing.T) {
 	defer goleak.VerifyNone(t)
+	probe, update, confidence := state.ProbeDelay, state.RouteUpdateDelay, state.MinimumConfidenceWindow
+	t.Cleanup(func() {
+		state.ProbeDelay, state.RouteUpdateDelay, state.MinimumConfidenceWindow = probe, update, confidence
+	})
 	state.ProbeDelay /= 3 // 3x faster
 	state.RouteUpdateDelay /= 3
 	state.MinimumConfidenceWindow /= 5

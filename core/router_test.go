@@ -746,3 +746,73 @@ BROADCAST_UPDATE_ROUTE (router: D, prefix: 10.0.0.4/32, seqno: 0, metric: 100000
 10.0.0.3/32 via (nh: C, router: C, prefix: 10.0.0.3/32, seqno: 0, metric: 10000000)
 10.0.0.4/32 via (nh: C, router: D, prefix: 10.0.0.4/32, seqno: 0, metric: 10000001)`, rs.StringRoutes())
 }
+
+func TestRouter_UnfeasibleUpdatePreferenceUsesTotalMetric(t *testing.T) {
+	cost, expiry := state.HopCost, state.RouteExpiryTime
+	defer func() { state.HopCost, state.RouteExpiryTime = cost, expiry }()
+	ConfigureConstants()
+	state.HopCost = 5
+	// Topology:
+	// A --(5, then 20)-- C
+	// A --(5)-- B --(10, then 20)-- C
+	// B's later update is unfeasible and its advertised metric is lower than
+	// the selected total metric, but its total metric through B is worse once
+	// link cost and HopCost are included.
+
+	h := &RouterHarness{}
+	cPrefix := nodeToPrefix("C")
+	rs := &state.RouterState{
+		Id:         "A",
+		SelfSeqno:  make(map[netip.Prefix]uint16),
+		Routes:     make(map[netip.Prefix]state.SelRoute),
+		Sources:    make(map[state.Source]state.FD),
+		Neighbours: MakeNeighbours("B", "C"),
+		Advertised: map[netip.Prefix]state.Advertisement{nodeToPrefix("A"): {NodeId: state.NodeId("A"), Expiry: maxTime}},
+	}
+
+	AC := AddLink(rs, NewMockEndpoint("C", 5))
+	_ = AddLink(rs, NewMockEndpoint("B", 5))
+
+	h.NeighUpdate(rs, "C", "C", cPrefix, 0, 0)
+	h.NeighUpdate(rs, "B", "C", cPrefix, 0, 10)
+	ComputeRoutes(rs, h)
+	assert.Equal(t, "C", string(rs.Routes[cPrefix].Nh))
+	assert.Equal(t, uint32(10), rs.Routes[cPrefix].Metric)
+	h.GetActions()
+
+	AC.metric = 20
+	ComputeRoutes(rs, h)
+	assert.Equal(t, "C", string(rs.Routes[cPrefix].Nh))
+	assert.Equal(t, uint32(25), rs.Routes[cPrefix].Metric)
+	h.GetActions()
+
+	h.NeighUpdate(rs, "B", "C", cPrefix, 0, 20)
+	a := h.GetActions()
+	assert.False(t, a.contains("REQUEST_SEQNO", state.NodeId("B")))
+}
+
+func TestRouteDeadbandIndependentOfOrder(t *testing.T) {
+	oldCost := state.HopCost
+	defer func() { state.HopCost = oldCost }()
+	state.HopCost = 0
+	for _, order := range [][]state.NodeId{{"B", "C"}, {"C", "B"}} {
+		h := &RouterHarness{}
+		p := nodeToPrefix("D")
+		rs := &state.RouterState{Id: "A", SelfSeqno: make(map[netip.Prefix]uint16), Routes: make(map[netip.Prefix]state.SelRoute), Sources: make(map[state.Source]state.FD), Neighbours: MakeNeighbours(order...)}
+		b := AddLink(rs, NewMockEndpoint("B", 100))
+		c := AddLink(rs, NewMockEndpoint("C", 120))
+		h.NeighUpdate(rs, "B", "D", p, 0, 0)
+		h.NeighUpdate(rs, "C", "D", p, 0, 0)
+		ComputeRoutes(rs, h)
+		assert.Equal(t, state.NodeId("B"), rs.Routes[p].Nh)
+		c.metric = 91
+		ComputeRoutes(rs, h)
+		assert.Equal(t, state.NodeId("B"), rs.Routes[p].Nh)
+		c.metric = 90
+		ComputeRoutes(rs, h)
+		assert.Equal(t, state.NodeId("C"), rs.Routes[p].Nh)
+		b.metric = 89
+		ComputeRoutes(rs, h)
+		assert.Equal(t, state.NodeId("C"), rs.Routes[p].Nh)
+	}
+}

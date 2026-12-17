@@ -23,9 +23,11 @@ func TestDispatch(t *testing.T) {
 		Env: env,
 	}
 
+	done := make(chan struct{})
 	var called bool
 
 	go func() {
+		defer close(done)
 		select {
 		case f := <-dispatchChan:
 			if err := f(state); err != nil {
@@ -41,7 +43,7 @@ func TestDispatch(t *testing.T) {
 		return nil
 	})
 
-	time.Sleep(150 * time.Millisecond)
+	<-done
 
 	if !called {
 		t.Fatal("Dispatch function was not executed")

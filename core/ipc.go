@@ -204,5 +204,4 @@ func HandleNylonIPCGet(s *state.State, rw *bufio.ReadWriter) error {
 	default:
 		return fmt.Errorf("unknown command %s", cmd)
 	}
-	return nil
 }

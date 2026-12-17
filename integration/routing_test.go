@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bytes"
 	"github.com/encodeous/nylon/state"
 	"go.uber.org/goleak"
 	"net/netip"
@@ -162,37 +163,49 @@ func TestPerHopFragmentation(t *testing.T) {
 	errs := vh.Start()
 
 	vn := vh.Net
-	cc := make(chan bool, 100)
+	defer vh.Stop()
+	ready, delivered := make(chan struct{}, 1), make(chan struct{}, 1)
+	probe := []byte{221, 1, 2, 3}
 	payload := make([]byte, 1480)
-	payload[0] = 222
-	payload[len(payload)-1] = 173
-
+	for i := range payload {
+		payload[i] = byte(i*37 + 222)
+	}
 	vn.SelfHandler = func(node state.NodeId, src, dst netip.Addr, data []byte) bool {
-		if node == "c" && src.String() == "10.0.0.1" && dst.String() == "10.0.0.3" &&
-			len(data) == len(payload) && data[0] == payload[0] && data[len(data)-1] == payload[len(payload)-1] {
-			cc <- true
+		if node == "c" && src.String() == "10.0.0.1" && dst.String() == "10.0.0.3" {
+			var signal chan struct{}
+			switch {
+			case bytes.Equal(data, probe):
+				signal = ready
+			case bytes.Equal(data, payload):
+				signal = delivered
+			}
+			select {
+			case signal <- struct{}{}:
+			default:
+			}
 		}
 		return true
 	}
-
-	go func() {
+	// Establish reachability separately so handshake retries do not consume the fragmentation deadline.
+	sendUntil := func(data []byte, received <-chan struct{}, timeout time.Duration, phase string) {
+		t.Helper()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
 		for {
 			select {
-			case <-vh.Context.Done():
+			case <-received:
 				return
-			case <-time.After(100 * time.Millisecond):
-				vn.Send("a", "10.0.0.1", "10.0.0.3", payload, 64)
+			case <-timer.C:
+				t.Fatalf("timed out waiting for %s", phase)
+			case err := <-errs:
+				t.Fatal(err)
+			case <-tick.C:
+				vn.Send("a", "10.0.0.1", "10.0.0.3", data, 64)
 			}
 		}
-	}()
-
-	select {
-	case <-cc:
-		t.Log("Got fragmented packet!")
-	case <-time.After(10 * time.Second):
-		t.Error("Timed out waiting for fragmented packet")
-	case err := <-errs:
-		t.Error(err)
 	}
-	vh.Stop()
+	sendUntil(probe, ready, 30*time.Second, "small packet over a-b-c")
+	sendUntil(payload, delivered, 10*time.Second, "fragmented packet")
 }

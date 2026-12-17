@@ -413,7 +413,6 @@ func (n *Nylon) handleNylonPacket(packet []byte, endpoint conn.Endpoint, peer *d
 	if neigh == nil {
 		// this should not be possible
 		panic("impossible state, peer added, but not a node in the network")
-		return
 	}
 
 	defer func() {
