@@ -25,13 +25,28 @@ var runCmd = &cobra.Command{
 			isVerbose = true
 		}
 
-		core.Bootstrap(centralPath, nodePath, logPath, isVerbose, opts)
+		core.Bootstrap(centralPath, nodePath, logPath, isVerbose, opts, func(cfg *state.LocalCfg) {
+			flags := cmd.Flags()
+			if flags.Changed("allow-exit-node") {
+				cfg.AllowExitNode, _ = flags.GetBool("allow-exit-node")
+			}
+			if flags.Changed("advertise-exit-node") {
+				cfg.AdvertiseExitNode, _ = flags.GetBool("advertise-exit-node")
+			}
+			if flags.Changed("exit-node") {
+				id, _ := flags.GetString("exit-node")
+				cfg.ExitNode = state.NodeId(id)
+			}
+		})
 	},
 	GroupID: "ny",
 }
 
 func init() {
 	rootCmd.AddCommand(runCmd)
+	runCmd.Flags().Bool("allow-exit-node", false, "Accept the legacy exit-node option")
+	runCmd.Flags().Bool("advertise-exit-node", false, "Provide exit forwarding")
+	runCmd.Flags().String("exit-node", "", "Select an exit node")
 
 	runCmd.Flags().BoolP("verbose", "v", false, "Verbose output")
 	runCmd.Flags().BoolVarP(&opts.DBG_log_probe, "dbg-probe", "p", false, "Write probes to console")

@@ -60,7 +60,7 @@ func fatal(msg string, err error) {
 }
 
 // Bootstrap provides startup logic in a real environment
-func Bootstrap(centralPath, nodePath, logPath string, verbose bool, opts state.NylonOptions) {
+func Bootstrap(centralPath, nodePath, logPath string, verbose bool, opts state.NylonOptions, overrides ...func(*state.LocalCfg)) {
 	setupDebugging(opts)
 	opts.ControlPlaneEnabled = true
 	level := slog.LevelInfo
@@ -71,6 +71,9 @@ func Bootstrap(centralPath, nodePath, logPath string, verbose bool, opts state.N
 	nodeCfg, err := readNodeConfig(nodePath)
 	if err != nil {
 		fatal("failed to read node config", err)
+	}
+	for _, override := range overrides {
+		override(nodeCfg)
 	}
 	centralCfg, err := readCentralConfig(centralPath)
 	if errors.Is(err, os.ErrNotExist) && nodeCfg.Dist != nil {

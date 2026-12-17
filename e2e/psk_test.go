@@ -115,12 +115,12 @@ func TestPresharedKey(t *testing.T) {
 	h.mu.Lock()
 	h.Nodes["client"] = clientContainer
 	h.mu.Unlock()
-	t.Cleanup(func() { clientContainer.Terminate(ctx) })
+	// Harness cleanup owns the registered client.
 
 	execClient := func(cmd string) {
 		t.Helper()
 		if _, _, err := h.Exec("client", []string{"/bin/sh", "-c", cmd}); err != nil {
-			t.Fatalf("client exec %q failed: %v", cmd, err)
+			t.Fatalf("client command failed: %v", err)
 		}
 	}
 	privText, _ := clientKey.MarshalText()
@@ -129,12 +129,12 @@ func TestPresharedKey(t *testing.T) {
 	otherText, _ := otherPSK.MarshalText()
 	setClientPSK := func(key []byte) {
 		t.Helper()
-		execClient(fmt.Sprintf("echo %s > /tmp/psk && wg set wg0 peer %s preshared-key /tmp/psk && rm /tmp/psk", key, node2Pub))
+		execClient(fmt.Sprintf("printf '%%s\\n' '%s' | wg set wg0 peer %s preshared-key /dev/stdin", key, node2Pub))
 	}
 
 	execClient("ip link add dev wg0 type wireguard")
 	execClient("ip address add dev wg0 10.0.0.4/32")
-	execClient(fmt.Sprintf("echo %s > /tmp/wg_priv && wg set wg0 private-key /tmp/wg_priv && rm /tmp/wg_priv", privText))
+	execClient(fmt.Sprintf("printf '%%s\\n' '%s' | wg set wg0 private-key /dev/stdin", privText))
 	execClient("ip link set up dev wg0")
 	execClient(fmt.Sprintf("wg set wg0 peer %s endpoint %s:57175 allowed-ips 10.0.0.0/24 persistent-keepalive 5", node2Pub, node2IP))
 	execClient("ip route add 10.0.0.0/24 dev wg0")

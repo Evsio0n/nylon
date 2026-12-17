@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"github.com/encodeous/nylon/polyamide"
 	"github.com/encodeous/nylon/state"
 	"net/netip"
@@ -101,6 +102,9 @@ func (n *Nylon) startExit(p *polyamide.Packet) decision {
 	if size+3 > maxFrameSize || len(exit) > 255 || len(origin) > 255 {
 		return decision{}
 	}
+	if n.DBG_trace_tc {
+		n.Trace.Submit(fmt.Sprintf("ExitEncap: %v -> %v, exit %s via %s\n", p.Source(), p.Destination(), exit, to.ID()))
+	}
 	b := newEnvelope(NyExitProtoId, size)
 	raw := b.Packet()[3:]
 	raw[0], raw[1], raw[2] = 64, byte(len(exit)), byte(len(origin))
@@ -125,6 +129,9 @@ func (n *Nylon) routeExit(p *polyamide.Packet) decision {
 		if to == nil {
 			return decision{}
 		}
+		if n.DBG_trace_tc {
+			n.Trace.Submit(fmt.Sprintf("ExitTransit: origin %s exit %s via %s\n", ep.origin, ep.exit, to.ID()))
+		}
 		p.Bytes()[3]--
 		return decision{action: actionM2L, to: to}
 	}
@@ -143,6 +150,9 @@ func (n *Nylon) routeExit(p *polyamide.Packet) decision {
 	p.Buffer.SetLen(len(ip))
 	if !nodeOwnsExitSourceAddr(&x.cfg, ep.origin, p.Source()) {
 		return decision{}
+	}
+	if n.DBG_trace_tc {
+		n.Trace.Submit(fmt.Sprintf("ExitDecap: origin %s %v -> %v\n", ep.origin, p.Source(), p.Destination()))
 	}
 	return decision{action: actionM2T}
 }
