@@ -1,43 +1,20 @@
 package cmd
 
-import (
-	"fmt"
+import "github.com/spf13/cobra"
 
-	"github.com/encodeous/nylon/core"
-	"github.com/spf13/cobra"
-)
-
-var inspectCmd = &cobra.Command{
-	Use:     "inspect",
-	Aliases: []string{"i"},
-	Short:   "Inspects the current state of nylon",
-	Run: func(cmd *cobra.Command, args []string) {
-		if len(args) != 1 {
-			fmt.Println("Usage: nylon inspect <interface>")
-			return
-		}
-		if ok, _ := cmd.Flags().GetBool("trace"); ok {
-			itf := args[0]
-			err := core.IPCTrace(itf)
-			if err != nil {
-				fmt.Println("Error:", err.Error())
-				return
-			}
-		} else {
-			itf := args[0]
-			result, err := core.IPCGet(itf)
-			if err != nil {
-				fmt.Println("Error:", err.Error())
-				return
-			}
-			fmt.Print(result)
-		}
-	},
-	GroupID: "ny",
-}
-
+// Retain the old command line while routing it through Nylon IPC.
 func init() {
-	rootCmd.AddCommand(inspectCmd)
-
-	inspectCmd.Flags().BoolP("trace", "t", false, "Enables live packet routing capture")
+	c := &cobra.Command{Use: "inspect <interface>", Aliases: []string{"i"}, Args: cobra.ExactArgs(1), Short: "Inspect node status or stream trace events", GroupID: "ny", RunE: func(c *cobra.Command, args []string) error {
+		target := statusCmd
+		if trace, _ := c.Flags().GetBool("trace"); trace {
+			target = traceCmd
+		}
+		if err := target.Flags().Set("interface", args[0]); err != nil {
+			return err
+		}
+		target.Run(target, nil)
+		return nil
+	}}
+	c.Flags().BoolP("trace", "t", false, "Stream routing trace")
+	rootCmd.AddCommand(c)
 }

@@ -3,12 +3,12 @@ package state
 import (
 	"cmp"
 	"fmt"
-	"net"
 	"net/netip"
 	"slices"
 	"strings"
 
-	"github.com/cilium/cilium/pkg/ip"
+	"github.com/goccy/go-yaml"
+	"go4.org/netipx"
 )
 
 type NodeCfg struct {
@@ -21,7 +21,7 @@ type NodeCfg struct {
 // RouterCfg represents a central representation of a node that can route
 type RouterCfg struct {
 	NodeCfg   `yaml:",inline"`
-	Endpoints []*DynamicEndpoint
+	Endpoints []string
 }
 type ClientCfg struct {
 	NodeCfg `yaml:",inline"`
@@ -32,11 +32,6 @@ type DistributionCfg struct {
 	Repos []string
 }
 
-type LocalDistributionCfg struct {
-	Key NyPublicKey
-	Url string
-}
-
 type CentralCfg struct {
 	Dist       *DistributionCfg `yaml:",omitempty"`
 	Routers    []RouterCfg
@@ -44,34 +39,44 @@ type CentralCfg struct {
 	Graph      []string
 	Timestamp  int64
 	ExcludeIPs []netip.Prefix `yaml:"exclude_ips,omitempty"` // split tunnel, default excluded ip ranges for the whole network, if empty, all advertised prefixes will be included
+
+	// PresharedKey is passed to WireGuard
+	PresharedKey *NyPresharedKey `yaml:"preshared_key,omitempty"`
 }
 
 // LocalCfg represents local node-level configuration
 type LocalCfg struct {
-	// Node Private Key
-	Key               NyPrivateKey
-	Id                NodeId                // unique id for this node
-	Port              uint16                // Address that the data plane can be accessed by
 	MTU               int                   `yaml:"mtu,omitempty"`                 // MTU for the nylon TUN interface. Default: 1420
 	FragmentMTU       int                   `yaml:"fragment_mtu,omitempty"`        // Maximum per-hop WireGuard UDP payload size after Nylon fragmentation. 0 disables fragmentation.
 	FragmentPeers     []NodeId              `yaml:"fragment_peers,omitempty"`      // Optional allowlist of upgraded next-hop peers; nil preserves all-peer behavior.
 	Dist              *LocalDistributionCfg `yaml:",omitempty"`                    // distribution configuration
-	UseSystemRouting  bool                  `yaml:"use_system_routing,omitempty"`  // all packets from peers will come out of the TUN interface
-	NoNetConfigure    bool                  `yaml:"no_net_configure,omitempty"`    // do not configure system networking at all
-	DnsResolvers      []string              `yaml:"dns_resolvers,omitempty"`       // dns resolvers used by nylon, currently only for config repo
-	InterfaceName     string                `yaml:"interface_name,omitempty"`      // the name of the nylon interface
 	LogLevel          string                `yaml:"log_level,omitempty"`           // debug, info, warn, or error
-	LogPath           string                `yaml:"log_path,omitempty"`            // if not empty, nylon will write to this file
 	Fwmark            uint32                `yaml:"fwmark,omitempty"`              // firewall mark for policy routing on Linux (0 = use port value); prevents routing loops when running alongside other VPNs (e.g. Tailscale)
-	UnexcludeIPs      []netip.Prefix        `yaml:"unexclude_ips,omitempty"`       // split tunnel, subtracts from centrally excluded ip ranges
-	ExcludeIPs        []netip.Prefix        `yaml:"exclude_ips,omitempty"`         // split tunnel, adds to the centrally excluded ip ranges
 	AllowExitNode     bool                  `yaml:"allow_exit_node,omitempty"`     // allow using an exit node from the network
 	AdvertiseExitNode bool                  `yaml:"advertise_exit_node,omitempty"` // advertise this node as an exit node
 	ExitNode          NodeId                `yaml:"exit_node,omitempty"`           // manually select an exit node to use
-	PreUp             []string              `yaml:"pre_up,omitempty"`              // a list of commands executed in order before the nylon interface is brought up
-	PreDown           []string              `yaml:"pre_down,omitempty"`            // a list of commands executed in order before the nylon interface is brought down
-	PostUp            []string              `yaml:"post_up,omitempty"`             // a list of commands executed in order after the nylon interface is brought up
-	PostDown          []string              `yaml:"post_down,omitempty"`           // a list of commands executed in order after the nylon interface is brought down
+	// Node Private Key
+	Key               NyPrivateKey
+	Id                NodeId         // unique id for this node
+	Port              uint16         // Address that the data plane can be accessed by
+	UseSystemRouting  bool           `yaml:"use_system_routing,omitempty"` // all packets from peers will come out of the TUN interface
+	NoTun             bool           `yaml:"no_tun,omitempty"`             // relay-only mode; requires no advertised addresses or prefixes
+	NoNetConfigure    bool           `yaml:"no_net_configure,omitempty"`   // do not configure system networking at all
+	DnsResolvers      []string       `yaml:"dns_resolvers,omitempty"`      // DNS resolvers used for endpoints and config repositories
+	InterfaceName     string         `yaml:"interface_name,omitempty"`     // the name of the nylon interface
+	LogPath           string         `yaml:"log_path,omitempty"`           // if not empty, nylon will write to this file
+	ObservabilityAddr string         `yaml:"observability_addr,omitempty"` // HTTP address for metrics, health, readiness, and service discovery
+	UnexcludeIPs      []netip.Prefix `yaml:"unexclude_ips,omitempty"`      // split tunnel, subtracts from centrally excluded ip ranges
+	ExcludeIPs        []netip.Prefix `yaml:"exclude_ips,omitempty"`        // split tunnel, adds to the centrally excluded ip ranges
+	PreUp             []string       `yaml:"pre_up,omitempty"`             // a list of commands executed in order before the nylon interface is brought up
+	PreDown           []string       `yaml:"pre_down,omitempty"`           // a list of commands executed in order before the nylon interface is brought down
+	PostUp            []string       `yaml:"post_up,omitempty"`            // a list of commands executed in order after the nylon interface is brought up
+	PostDown          []string       `yaml:"post_down,omitempty"`          // a list of commands executed in order after the nylon interface is brought down
+}
+
+type LocalDistributionCfg struct {
+	Key NyPublicKey
+	Url string
 }
 
 func (c *LocalCfg) EffectiveMTU() int {
@@ -81,8 +86,23 @@ func (c *LocalCfg) EffectiveMTU() int {
 	return c.MTU
 }
 
-func (c *LocalCfg) EffectiveFragmentMTU() int {
-	return c.FragmentMTU
+const (
+	DefaultMTU = 1420
+	MinMTU     = 576
+	MaxMTU     = 1420
+	MaxTunMTU  = 1500
+)
+
+func (c *CentralCfg) Clone() (error, *CentralCfg) {
+	data, err := yaml.Marshal(c)
+	if err != nil {
+		return err, nil
+	}
+	var dst CentralCfg
+	if err = yaml.Unmarshal(data, &dst); err != nil {
+		return err, nil
+	}
+	return nil, &dst
 }
 
 // GetPrefixes returns all unique prefixes from all nodes
@@ -132,50 +152,27 @@ func parseSymbolList(s string, validSymbols []string) ([]string, error) {
 			continue
 		}
 		if !slices.Contains(validSymbols, x) {
-			return nil, fmt.Errorf(`%s is not a valid node/group`, x)
+			return nil, fmt.Errorf(`invalid graph: %s is not a valid node/group`, x)
 		}
 		line = append(line, x)
 	}
 	if len(line) == 0 {
-		return nil, fmt.Errorf(`node/group list must not be empty`)
+		return nil, fmt.Errorf(`invalid graph: node/group list must not be empty`)
 	}
 	slices.Sort(line)
 	return line, nil
 }
 
-func toIPNets(prefixes []netip.Prefix) []*net.IPNet {
-	nets := make([]*net.IPNet, 0, len(prefixes))
-	for _, p := range prefixes {
-		if p.IsValid() {
-			nets = append(nets, &net.IPNet{
-				IP:   p.Addr().AsSlice(),
-				Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen()),
-			})
-		}
+func MakeSet(prefix []netip.Prefix) *netipx.IPSet {
+	builder := netipx.IPSetBuilder{}
+	for _, pfx := range prefix {
+		builder.AddPrefix(pfx)
 	}
-	return nets
-}
-
-func fromIPNets(nets []*net.IPNet) []netip.Prefix {
-	output := make([]netip.Prefix, 0, len(nets))
-	for _, n := range nets {
-		if addr, ok := netip.AddrFromSlice(n.IP); ok {
-			ones, _ := n.Mask.Size()
-			output = append(output, netip.PrefixFrom(addr.Unmap(), ones))
-		}
+	res, err := builder.IPSet()
+	if err != nil {
+		panic(err)
 	}
-	return output
-}
-
-func SubtractPrefix(includesPrefix, excludesPrefix []netip.Prefix) []netip.Prefix {
-	result := ip.RemoveCIDRs(toIPNets(includesPrefix), toIPNets(excludesPrefix))
-	ipv4, ipv6 := ip.CoalesceCIDRs(result)
-	return fromIPNets(append(ipv4, ipv6...))
-}
-
-func CoalescePrefix(prefixes []netip.Prefix) []netip.Prefix {
-	ipv4, ipv6 := ip.CoalesceCIDRs(toIPNets(prefixes))
-	return fromIPNets(append(ipv4, ipv6...))
+	return res
 }
 
 /*
@@ -215,7 +212,7 @@ func ParseGraph(graph []string, nodes []string) ([]Pair[NodeId, NodeId], error) 
 			}
 			grp := strings.TrimSpace(spl[0])
 			if slices.Contains(nodes, grp) {
-				return nil, fmt.Errorf("group name must not be a node name: %s", grp)
+				return nil, fmt.Errorf("invalid graph: group name must not be a node name: %s", grp)
 			}
 			symbols = append(symbols, grp)
 		}
@@ -235,7 +232,7 @@ func ParseGraph(graph []string, nodes []string) ([]Pair[NodeId, NodeId], error) 
 			spl := strings.Split(line, "=")
 			grp := strings.TrimSpace(spl[0])
 			if _, ok := groups[grp]; ok {
-				return nil, fmt.Errorf("duplicate group name: %s", grp)
+				return nil, fmt.Errorf("invalid graph: duplicate group name: %s", grp)
 			}
 			lst, err := parseSymbolList(spl[1], symbols)
 			if err != nil {
@@ -262,7 +259,7 @@ func ParseGraph(graph []string, nodes []string) ([]Pair[NodeId, NodeId], error) 
 				return nil, err
 			}
 			if len(names) < 2 {
-				return nil, fmt.Errorf("invalid pairing, %v", names)
+				return nil, fmt.Errorf("invalid graph: invalid pairing, %v", names)
 			}
 			interconnectNodes := make([]NodeId, 0)
 			for _, name := range names {
@@ -293,7 +290,7 @@ func ParseGraph(graph []string, nodes []string) ([]Pair[NodeId, NodeId], error) 
 				cycleNodes = append(cycleNodes, node)
 			}
 			slices.Sort(cycleNodes)
-			return nil, fmt.Errorf("cycle detected in graph: %v", cycleNodes)
+			return nil, fmt.Errorf("invalid graph: cycle detected in graph: %v", cycleNodes)
 		}
 		delete(topo, group)
 
@@ -406,24 +403,31 @@ func (e *CentralCfg) FindNodeBy(pkey NyPublicKey) *NodeId {
 func ExpandCentralConfig(cfg *CentralCfg) {
 	// compatibility & convenience: advertise address as a host address (/32 or /128)
 	for idx, node := range cfg.Routers {
-		for _, addr := range node.Addresses {
-			advAddress := StaticPrefixHealth{
-				Prefix: AddrToPrefix(addr),
-				Metric: 0,
-			}
-			node.Prefixes = append([]PrefixHealthWrapper{{&advAddress}}, node.Prefixes...)
-		}
+		expandNodeAddresses(&node.NodeCfg)
 		cfg.Routers[idx] = node
 	}
 	for idx, node := range cfg.Clients {
-		for _, addr := range node.Addresses {
-			advAddress := StaticPrefixHealth{
-				Prefix: AddrToPrefix(addr),
-				Metric: 0,
-			}
-			node.Prefixes = append([]PrefixHealthWrapper{{&advAddress}}, node.Prefixes...)
-		}
+		expandNodeAddresses(&node.NodeCfg)
 		cfg.Clients[idx] = node
+	}
+}
+
+func expandNodeAddresses(node *NodeCfg) {
+	prefixes := make(map[netip.Prefix]struct{}, len(node.Prefixes))
+	for _, prefix := range node.Prefixes {
+		prefixes[prefix.GetPrefix()] = struct{}{}
+	}
+	for _, addr := range node.Addresses {
+		prefix := AddrToPrefix(addr)
+		if _, ok := prefixes[prefix]; ok {
+			continue
+		}
+		advAddress := StaticPrefixHealth{
+			Prefix: prefix,
+			Metric: 0,
+		}
+		node.Prefixes = append([]PrefixHealthWrapper{{&advAddress}}, node.Prefixes...)
+		prefixes[prefix] = struct{}{}
 	}
 }
 

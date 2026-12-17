@@ -5,32 +5,26 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/encodeous/nylon/polyamide/ipc"
-	"github.com/encodeous/nylon/polyamide/tun"
-	"github.com/encodeous/nylon/state"
+	"github.com/encodeous/nylon/polyamide"
 )
 
-func InitUAPI(e *state.Env, itfName string) (net.Listener, error) {
-	fileUAPI, err := ipc.UAPIOpen(itfName)
-
-	uapi, err := ipc.UAPIListen(itfName, fileUAPI)
-	if err != nil {
-		return nil, err
-	}
-	return uapi, nil
-}
-
-func InitInterface(logger *slog.Logger, ifName string, fwmark uint32) error {
+func InitInterface(logger *slog.Logger, ifName string) error {
 	return nil
 }
-
-func CleanupInterface(logger *slog.Logger, ifName string, fwmark uint32) {}
 
 func ConfigureAlias(logger *slog.Logger, ifName string, addr netip.Addr) error {
 	if addr.Is4() {
 		return Exec(logger, "/sbin/ifconfig", ifName, "alias", addr.String(), "255.255.255.255")
 	} else {
 		return Exec(logger, "/sbin/ifconfig", ifName, "inet6", addr.String(), "alias")
+	}
+}
+
+func RemoveAlias(logger *slog.Logger, ifName string, addr netip.Addr) error {
+	if addr.Is4() {
+		return Exec(logger, "/sbin/ifconfig", ifName, "-alias", addr.String())
+	} else {
+		return Exec(logger, "/sbin/ifconfig", ifName, "inet6", addr.String(), "-alias")
 	}
 }
 
@@ -55,7 +49,7 @@ func PrefixToMaskString(p netip.Prefix) string {
 	return net.IP(mask).String()
 }
 
-func ConfigureRoute(logger *slog.Logger, dev tun.Device, itfName string, route netip.Prefix, fwmark uint32) error {
+func ConfigureRoute(logger *slog.Logger, dev polyamide.TUNDevice, itfName string, route netip.Prefix, mark uint32) error {
 	if route.Addr().Is6() {
 		return Exec(logger, "/sbin/route", "-n", "add", "-inet6", route.String(), "-interface", itfName)
 	} else {
@@ -65,7 +59,7 @@ func ConfigureRoute(logger *slog.Logger, dev tun.Device, itfName string, route n
 	}
 }
 
-func RemoveRoute(logger *slog.Logger, dev tun.Device, itfName string, route netip.Prefix, fwmark uint32) error {
+func RemoveRoute(logger *slog.Logger, dev polyamide.TUNDevice, itfName string, route netip.Prefix, mark uint32) error {
 	if route.Addr().Is6() {
 		return Exec(logger, "/sbin/route", "-n", "delete", "-inet6", route.String(), "-interface", itfName)
 	} else {
@@ -74,9 +68,3 @@ func RemoveRoute(logger *slog.Logger, dev tun.Device, itfName string, route neti
 		return Exec(logger, "/sbin/route", "-n", "delete", "-net", addr.String(), "-netmask", netmask, "-interface", itfName)
 	}
 }
-
-func SetupExitNode(logger *slog.Logger, ifName string, sourcePrefixes []netip.Prefix) error {
-	return nil
-}
-
-func CleanupExitNode(logger *slog.Logger, ifName string, sourcePrefixes []netip.Prefix) {}

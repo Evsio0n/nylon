@@ -151,31 +151,21 @@ func TestParseGraph_InvalidGraph(t *testing.T) {
 	failGraph(t, `a=a`)
 }
 
-func TestSubtractPrefixDirect(t *testing.T) {
-	includes := []netip.Prefix{
-		netip.MustParsePrefix("10.0.0.1/32"),
-		netip.MustParsePrefix("10.0.0.2/32"),
-		netip.MustParsePrefix("10.0.0.3/32"),
+func TestExpandCentralConfigIsIdempotent(t *testing.T) {
+	addr := netip.MustParseAddr("192.0.2.1")
+	cfg := CentralCfg{
+		Routers: []RouterCfg{{
+			NodeCfg: NodeCfg{
+				Id:        "router",
+				Addresses: []netip.Addr{addr},
+			},
+		}},
 	}
-	excludes := []netip.Prefix{
-		netip.MustParsePrefix("10.0.0.3/32"),
-	}
-	result := SubtractPrefix(includes, excludes)
-	assert.ElementsMatch(t, result, []netip.Prefix{
-		netip.MustParsePrefix("10.0.0.1/32"),
-		netip.MustParsePrefix("10.0.0.2/32"),
-	})
-}
 
-func TestSubtractPrefixLargerRange(t *testing.T) {
-	includes := []netip.Prefix{
-		netip.MustParsePrefix("10.0.0.1/32"),
-		netip.MustParsePrefix("10.0.0.2/32"),
-		netip.MustParsePrefix("10.0.0.3/32"),
+	ExpandCentralConfig(&cfg)
+	ExpandCentralConfig(&cfg)
+
+	if assert.Len(t, cfg.Routers[0].Prefixes, 1) {
+		assert.Equal(t, AddrToPrefix(addr), cfg.Routers[0].Prefixes[0].GetPrefix())
 	}
-	excludes := []netip.Prefix{
-		netip.MustParsePrefix("10.0.0.0/24"),
-	}
-	result := SubtractPrefix(includes, excludes)
-	assert.ElementsMatch(t, result, []netip.Prefix{})
 }

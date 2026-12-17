@@ -8,8 +8,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/encodeous/nylon/polyamide/device"
+	"github.com/encodeous/nylon/polyamide"
 	"github.com/encodeous/nylon/state"
+	"github.com/encodeous/polyamide-wireguard-go/device"
 )
 
 const (
@@ -32,95 +33,6 @@ type nylonFragmentBuffer struct {
 	expires  time.Time
 }
 
-func (n *Nylon) maybeFragmentForward(s *state.State, packet *device.TCElement) (bool, error) {
-	fragmentMTU := s.LocalCfg.EffectiveFragmentMTU()
-	if fragmentMTU == 0 {
-		return false, nil
-	}
-	maxPacketLen := maxPlaintextForTransportMTU(fragmentMTU, s.LocalCfg.EffectiveMTU())
-	if maxPacketLen <= 0 || len(packet.Packet) <= maxPacketLen {
-		return false, nil
-	}
-	if packet.ToPeer == nil {
-		return false, errors.New("cannot fragment packet without destination peer")
-	}
-	if len(s.LocalCfg.FragmentPeers) > 0 {
-		nid := s.FindNodeBy(state.NyPublicKey(packet.ToPeer.GetPublicKey()))
-		if nid == nil || !slices.Contains(s.LocalCfg.FragmentPeers, *nid) {
-			return false, nil
-		}
-	}
-	if packet.GetIPVersion() == NyFragProtoId {
-		return false, fmt.Errorf("fragment packet size %d exceeds fragment_mtu %d", len(packet.Packet), fragmentMTU)
-	}
-
-	fragments, err := n.fragmentPacket(packet, maxPacketLen)
-	if err != nil {
-		return false, err
-	}
-	packet.Fragments = fragments
-	return true, nil
-}
-
-func (n *Nylon) fragmentPacket(packet *device.TCElement, maxPacketLen int) ([]*device.TCElement, error) {
-	maxPayloadLen := maxPacketLen - device.PolyHeaderSize - nylonFragmentHeaderLen
-	if maxPayloadLen <= 0 {
-		return nil, fmt.Errorf("fragment_mtu leaves no room for fragment payload")
-	}
-	if len(packet.Packet) > device.MaxContentSize {
-		return nil, fmt.Errorf("packet too large to fragment: %d", len(packet.Packet))
-	}
-
-	packetID := n.fragSeq.Add(1)
-	totalLen := len(packet.Packet)
-	fragments := make([]*device.TCElement, 0, (totalLen+maxPayloadLen-1)/maxPayloadLen)
-	for offset := 0; offset < totalLen; offset += maxPayloadLen {
-		end := offset + maxPayloadLen
-		if end > totalLen {
-			end = totalLen
-		}
-		chunk := packet.Packet[offset:end]
-		fragLen := device.PolyHeaderSize + nylonFragmentHeaderLen + len(chunk)
-
-		frag := n.Device.NewTCElement()
-		frag.InitPacket(NyFragProtoId, uint16(fragLen))
-		frag.ToPeer = packet.ToPeer
-		frag.ToEp = packet.ToEp
-		frag.Priority = packet.Priority
-
-		payload := frag.Payload()
-		payload[0] = nylonFragmentVersion
-		binary.BigEndian.PutUint64(payload[1:9], packetID)
-		binary.BigEndian.PutUint16(payload[9:11], uint16(totalLen))
-		binary.BigEndian.PutUint16(payload[11:13], uint16(offset))
-		copy(payload[nylonFragmentHeaderLen:], chunk)
-		fragments = append(fragments, frag)
-	}
-	return fragments, nil
-}
-
-func (n *Nylon) handleNylonFragment(packet *device.TCElement) bool {
-	if packet.FromPeer == nil {
-		n.env.Log.Debug("dropping fragment without source peer")
-		return false
-	}
-	reassembled, complete, err := n.acceptFragment(packet.FromPeer.GetPublicKey(), packet.Payload())
-	if err != nil {
-		n.env.Log.Debug("dropping malformed fragment", "err", err)
-		return false
-	}
-	if !complete {
-		return false
-	}
-
-	// Reuse the final fragment's buffer and its existing receive batch. A
-	// recursive single-packet TCBatch allocates a fresh state and writes to TUN
-	// once per completed packet, defeating the receiver's normal batching.
-	copy(packet.Buffer[device.MessageTransportHeaderSize:], reassembled)
-	packet.Packet = packet.Buffer[device.MessageTransportHeaderSize : device.MessageTransportHeaderSize+len(reassembled)]
-	return true
-}
-
 func (n *Nylon) acceptFragment(peer device.NoisePublicKey, payload []byte) ([]byte, bool, error) {
 	if len(payload) <= nylonFragmentHeaderLen {
 		return nil, false, errors.New("fragment payload too short")
@@ -133,7 +45,7 @@ func (n *Nylon) acceptFragment(peer device.NoisePublicKey, payload []byte) ([]by
 	totalLen := int(binary.BigEndian.Uint16(payload[9:11]))
 	offset := int(binary.BigEndian.Uint16(payload[11:13]))
 	chunk := payload[nylonFragmentHeaderLen:]
-	if totalLen <= 0 || totalLen > device.MaxContentSize {
+	if totalLen <= 0 || totalLen > maxFrameSize {
 		return nil, false, fmt.Errorf("invalid reassembled packet length %d", totalLen)
 	}
 	if offset < 0 || offset+len(chunk) > totalLen {
@@ -155,6 +67,12 @@ func (n *Nylon) acceptFragment(peer device.NoisePublicKey, payload []byte) ([]by
 		buf = nil
 	}
 	if buf == nil {
+		if n.fragReassembly == nil {
+			n.fragReassembly = make(map[nylonFragmentKey]*nylonFragmentBuffer)
+		}
+		if len(n.fragReassembly) >= 512 {
+			return nil, false, errors.New("fragment table full")
+		}
 		buf = &nylonFragmentBuffer{
 			total:   totalLen,
 			data:    make([]byte, totalLen),
@@ -229,4 +147,68 @@ func wireGuardPaddingSize(packetSize, mtu int) int {
 		paddedSize = mtu
 	}
 	return paddedSize - lastUnit
+}
+
+const maxFrameSize = polyamide.LargeBufferSize - polyamide.Headroom - polyamide.Tailroom
+
+func newEnvelope(version byte, size int) *polyamide.Buffer {
+	b := polyamide.GetBuffer(size + 3)
+	b.SetLen(size + 3)
+	b.Packet()[0] = version << 4
+	binary.BigEndian.PutUint16(b.Packet()[1:3], uint16(size))
+	return b
+}
+
+// forward takes ownership and fragments independently for the outgoing link.
+func (r *meshRouter) forward(b *polyamide.Buffer, to polyamide.Peer) error {
+	cfg := &r.n.LocalCfg
+	if cfg.FragmentMTU == 0 || to == nil || (len(cfg.FragmentPeers) > 0 && !slices.Contains(cfg.FragmentPeers, state.NodeId(to.ID()))) {
+		return r.m2l.Add(polyamide.M2LPacket{Buffer: b, To: to})
+	}
+	limit := maxPlaintextForTransportMTU(cfg.FragmentMTU, cfg.EffectiveMTU())
+	raw := b.Packet()
+	if len(raw) <= limit {
+		return r.m2l.Add(polyamide.M2LPacket{Buffer: b, To: to})
+	}
+	defer b.Release()
+	chunk := limit - 3 - nylonFragmentHeaderLen
+	if chunk <= 0 || len(raw) > maxFrameSize {
+		return polyamide.ErrMessageTooLarge
+	}
+	id := r.n.fragSeq.Add(1)
+	for off := 0; off < len(raw); off += chunk {
+		part := raw[off:min(off+chunk, len(raw))]
+		frag := newEnvelope(NyFragProtoId, nylonFragmentHeaderLen+len(part))
+		p := frag.Packet()[3:]
+		p[0] = nylonFragmentVersion
+		binary.BigEndian.PutUint64(p[1:9], id)
+		binary.BigEndian.PutUint16(p[9:11], uint16(len(raw)))
+		binary.BigEndian.PutUint16(p[11:13], uint16(off))
+		copy(p[13:], part)
+		if err := r.m2l.Add(polyamide.M2LPacket{Buffer: frag, To: to}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (n *Nylon) reassemble(pkt *polyamide.Packet) bool {
+	defer pkt.Buffer.Release()
+	if pkt.From == nil || len(pkt.Bytes()) < 3 {
+		return false
+	}
+	data, ok, _ := n.acceptFragment(device.NoisePublicKey(pkt.From.PublicKey()), pkt.Bytes()[3:])
+	if !ok {
+		return false
+	}
+	if len(data) >= 3 && data[0]>>4 == 9 && int(binary.BigEndian.Uint16(data[1:3])) == len(data)-3 {
+		pkt.Buffer = polyamide.CopyBuffer(data)
+		return true
+	}
+	ip, valid := polyamide.IPBytes(data)
+	if !valid {
+		return false
+	}
+	pkt.Buffer = polyamide.CopyBuffer(ip)
+	return true
 }

@@ -1,0 +1,141 @@
+---
+title: Getting Started
+description: Learn how to set up your first nylon network.
+sidebar:
+  order: 1
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+This guide will walk you through setting up a basic nylon network with two nodes.
+
+```mermaid
+graph LR
+    node1(node-1<br/>10.0.0.1) <--> node2(node-2<br/>10.0.0.2)
+```
+
+## Prerequisites
+
+- Two machines with UDP port `57175` open (can configure with a different port).
+- Build this fork using Go 1.26.3 or later from its repository root. Keep the pinned transport under `third_party/wireguard` alongside the main module.
+
+  ```bash
+  go build -o nylon .
+  ```
+
+:::note
+The Linux and macOS versions are well tested, but the Windows TUN interface has known stability issues. For Windows, we recommend using [WireGuard for Windows](https://www.wireguard.com/install/) and connecting to a Linux/macOS machine as a [passive client](/guides/wg-clients).
+:::
+
+<Steps>
+
+1. ### Create Node Configuration
+
+   On each node, generate `node.yaml` and a WireGuard keypair:
+
+   ```bash
+   nylon init
+   ```
+
+   The interactive setup asks for a unique node ID and other common settings.
+   It writes the private key to a user-readable-only config file and prints the
+   public key for the central configuration. Advanced network, DNS,
+   distribution, and hook settings are available from the same setup flow.
+
+   :::tip
+   For automated setup, pass the node ID and any other settings as flags, such
+   as `nylon init --id node-1`. Pass an existing WireGuard private key with
+   `--key`, or use `nylon key` when you only need to generate a keypair.
+   :::
+
+   The generated file contains:
+
+   ```yaml title="node.yaml"
+   key: <GENERATED_PRIVATE_KEY>
+   id: node-1
+   port: 57175
+   ```
+
+2. ### Create Central Configuration
+
+   The `central.yaml` file defines the topology of your network. Create one file and share it across all nodes.
+
+   ```yaml title="central.yaml"
+   routers:
+     - id: node-1
+       pubkey: <NODE_1_PUBLIC_KEY>
+       endpoints:
+         - "node1.example.com:57175" # could be a domain name
+         - "192.168.1.2:57175" # could be a local ip
+       addresses:
+         - 10.0.0.1 # this is the internal nylon IP
+     - id: node-2
+       pubkey: <NODE_2_PUBLIC_KEY>
+       endpoints:
+         - "node2.example.com:57175"
+       addresses:
+         - 10.0.0.2
+
+   # Define the connections between nodes
+   graph:
+     - node-1, node-2 # This means node-1 and node-2 will try to connect to each other
+   ```
+
+
+3. ### Validate your configuration
+
+   Before launching, you can check that your config files are correct:
+
+   ```bash
+   nylon verify central.yaml --node node.yaml
+   ```
+
+4. ### Launch nylon
+
+   Run nylon on both machines:
+
+   ```bash
+   sudo nylon run -c central.yaml -n node.yaml
+   ```
+
+   After a few seconds, the nodes will discover each other and establish a secure tunnel. You should be able to ping `10.0.0.2` from `node-1`.
+
+   :::tip[Running as a service]
+   On Linux with systemd, the installer also set nylon up as a service. To run it that way instead, stop the nylon you started above (Ctrl+C), then run:
+
+   ```bash
+   sudo mv node.yaml central.yaml /etc/nylon/
+   sudo systemctl start nylon
+   ```
+
+   The service reads its configs from `/etc/nylon` (readable only by root) and starts on boot. Follow its logs with `journalctl -u nylon -f`. Re-running the installer upgrades nylon and restarts the service if it's running.
+   :::
+
+</Steps>
+
+## Quick Setup with a Setup Token
+
+Once your network is running, you can enrol more nodes with a one-time setup token instead of editing `central.yaml` by hand. On a node that is already part of the network, run:
+
+```bash
+nylon init --serve
+```
+
+This reads its existing `node.yaml` and `central.yaml`, prints a setup token, and waits on TCP port `57175` for one node to join. On the new node, run:
+
+```bash
+nylon init --connect <serving-node-ip> --token <setup-token> --address 10.0.0.2
+```
+
+The new node generates its key, is added to the central configuration with the addresses given by `--address` and any prefixes given by `--prefix` (both repeatable), and receives a copy of the updated configuration. The new node has no connections yet: add it to `graph` before distributing the configuration. The node ID defaults to the hostname; pass `--id` to choose another. The exchange is encrypted with the token, and the token can only be used once.
+
+The serving node keeps its own `central.yaml` unchanged, so it stays in sync with the rest of the network, and writes the updated configuration to `central.join.yaml` instead. The new node can connect once that configuration is distributed: copy it to every node as `central.yaml` and run `nylon reload`, or, if the network uses [Config Distribution](/guides/config-distribution), seal it with `nylon seal` and publish the bundle. The serving node prints the exact steps.
+
+## Next Steps
+
+- Learn how to connect [Passive Nodes](/guides/wg-clients) to support edge platforms like iOS.
+- Discover how to use [Config Distribution](/guides/config-distribution) to manage your network configuration with ease.
+- Setup nylon without a static public IP using [Dynamic DNS & Port Forwarding](/guides/port-forward).
+- Monitor your nodes with [Prometheus metrics and health checks](/guides/observability).
+{/* TODO: Advanced Routing guide (Anycast, Prefix Healthchecks) */}
+{/* TODO: Monitoring and Debugging guide */}

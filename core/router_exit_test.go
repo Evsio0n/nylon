@@ -9,13 +9,7 @@ import (
 )
 
 func TestComputeSysRouteTable_ExitNodeDefaultsAreLocalCaptureOnly(t *testing.T) {
-	r := &NylonRouter{
-		State: &state.State{
-			Env: &state.Env{
-				LocalCfg: state.LocalCfg{Id: "node-a"},
-			},
-		},
-	}
+	r := &Nylon{ConfigState: state.ConfigState{LocalCfg: state.LocalCfg{Id: "node-a"}}}
 	r.RouterState = &state.RouterState{
 		Id: "node-a",
 		Routes: map[netip.Prefix]state.SelRoute{

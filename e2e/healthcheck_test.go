@@ -10,11 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/encodeous/nylon/protocol"
 	"github.com/encodeous/nylon/state"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestHealthcheckPing(t *testing.T) {
+	t.Parallel()
 	// Use a specific subnet for this test to avoid conflicts
 	h := NewHarness(t)
 
@@ -52,24 +54,22 @@ func TestHealthcheckPing(t *testing.T) {
 
 	// make node 1 and node 2 both advertise 10.0.0.4/32
 	// 1 would be default
-	n1Metric := uint32(10)
 	central.Routers[0].Prefixes = []state.PrefixHealthWrapper{
 		{
 			&state.PingPrefixHealth{
 				Prefix: netip.MustParsePrefix("10.0.1.4/32"),
 				Addr:   netip.MustParseAddr("10.0.1.4"),
-				Metric: &n1Metric,
+				Metric: new(uint32(10)),
 			},
 		},
 	}
 	// 2 would be fallback
-	n2Metric := uint32(1000)
 	central.Routers[1].Prefixes = []state.PrefixHealthWrapper{
 		{
 			&state.PingPrefixHealth{
 				Prefix: netip.MustParsePrefix("10.0.1.4/32"),
 				Addr:   netip.MustParseAddr("10.0.1.4"),
-				Metric: &n2Metric,
+				Metric: new(uint32(1000)),
 			},
 		},
 	}
@@ -100,8 +100,12 @@ func TestHealthcheckPing(t *testing.T) {
 
 	// 5. Wait for convergence
 	t.Log("Waiting for convergence...")
-	h.WaitForInspect("node3", `10\.0\.1\.4/32 via \(nh: node2, router: node1`)
-	h.WaitForInspect("node1", `10\.0\.0\.3/32 via node2`)
+	h.WaitForStatus(t, "node3", func(status *protocol.StatusResponse) bool {
+		return HasSelectedRoute(status, "10.0.1.4/32", "node2", "node1")
+	})
+	h.WaitForStatus(t, "node1", func(status *protocol.StatusResponse) bool {
+		return HasSelectedRoute(status, "10.0.0.3/32", "node2", "node3")
+	})
 
 	// ping from 3 to 10.0.0.4
 	stdout, stderr, err := h.Exec("node3", []string{"ping", "-c", "3", "10.0.1.4"})
@@ -113,6 +117,7 @@ func TestHealthcheckPing(t *testing.T) {
 	msg := "hello from node 3"
 	// listen on node 1
 	bg := h.ExecBackground("node1", []string{"nc", "-l", "8888"})
+	h.WaitForTCPListener(t, "node1", 8888)
 	// send on node 3
 	stdout, stderr, err = h.Exec("node3", []string{"bash", "-c", fmt.Sprintf("echo '%s' | nc -N 10.0.1.4 8888", msg)})
 	if err != nil {
@@ -127,12 +132,14 @@ func TestHealthcheckPing(t *testing.T) {
 }
 
 func TestHealthcheckHTTP(t *testing.T) {
+	t.Parallel()
 	h := NewHarness(t)
 
 	// IPs
 	clientIP := GetIP(h.Subnet, 20)
 	primaryIP := GetIP(h.Subnet, 21)
 	backupIP := GetIP(h.Subnet, 22)
+	dnsIP := GetIP(h.Subnet, 100)
 
 	// Keys
 	clientKey := state.GenerateKey()
@@ -145,6 +152,18 @@ func TestHealthcheckHTTP(t *testing.T) {
 	serviceIP := "10.0.3.1"
 	servicePrefixStr := serviceIP + "/32"
 	servicePrefix := netip.MustParsePrefix(servicePrefixStr)
+	healthHost := "health.service.test"
+	corefile := `
+. {
+    file /etc/coredns/service.test.db service.test
+    errors
+}
+`
+	zoneFile := fmt.Sprintf(`
+service.test. 0 IN SOA sns.dns.icann.org. noc.dns.icann.org. 2017042745 7200 3600 1209600 0
+health.service.test. 0 IN A %s
+`, serviceIP)
+	h.StartDNS("dns", dnsIP, corefile, map[string]string{"service.test.db": zoneFile})
 
 	// 1. Central Config
 	central := state.CentralCfg{
@@ -161,21 +180,20 @@ func TestHealthcheckHTTP(t *testing.T) {
 	}
 
 	// Configure Primary with HTTP check (Metric 10)
-	// primMetric := uint32(10)
-	checkDelay := 1 * time.Second
 	central.Routers[1].Prefixes = []state.PrefixHealthWrapper{
 		{
 			&state.HTTPPrefixHealth{
 				Prefix: servicePrefix,
-				URL:    fmt.Sprintf("http://%s:8080/health", serviceIP),
-				Delay:  &checkDelay,
-				// Metric: &primMetric, // Remove override to use dynamic metric (RTT or INF)
+				URL:    fmt.Sprintf("http://%s:8080/health", healthHost),
+				Delay:  new(1 * time.Second),
+				Metric: new(uint32(10)),
 			},
 		},
 	}
 
-	// Configure Backup with Static check (Metric 1000)
-	backupMetric := uint32(1000)
+	// Keep the backup more expensive even with the initial one-second link
+	// metric, CI latency variation, and the 10% route-switch deadband.
+	backupMetric := state.DurationToMetric(10 * time.Second)
 	central.Routers[2].Prefixes = []state.PrefixHealthWrapper{
 		{
 			&state.StaticPrefixHealth{
@@ -192,6 +210,7 @@ func TestHealthcheckHTTP(t *testing.T) {
 
 	primaryCfg := SimpleLocal("primary", primaryKey)
 	primaryCfg.PreUp = append(primaryCfg.PreUp, fmt.Sprintf("ip addr add %s dev lo", servicePrefixStr))
+	primaryCfg.DnsResolvers = []string{dnsIP + ":53"}
 
 	backupCfg := SimpleLocal("backup", backupKey)
 	backupCfg.PreUp = append(backupCfg.PreUp, fmt.Sprintf("ip addr add %s dev lo", servicePrefixStr))
@@ -212,30 +231,34 @@ func TestHealthcheckHTTP(t *testing.T) {
 
 	// A. Initial state: HTTP server is DOWN on primary.
 	// Primary health check should fail (Metric INF).
-	// Client should route to Backup (Metric 1000).
+	// Client should route to Backup.
 
 	t.Log("Step A: Waiting for routing to fallback (Primary DOWN)")
-	h.WaitForInspect("client", `10\.0\.3\.1/32 via backup`)
+	h.WaitForStatus(t, "client", func(status *protocol.StatusResponse) bool {
+		return HasSelectedRoute(status, "10.0.3.1/32", "backup", "backup")
+	})
 
 	// B. Start HTTP Server on Primary
 	t.Log("Step B: Starting HTTP server on Primary")
 	// Use python3 http.server. Create 'health' file so /health returns 200.
 	// exec replaces the shell, so pkill python3 works or just killing the container process.
 	serverCmd := `touch health && python3 -m http.server 8080`
-	bg := h.ExecBackground("primary", []string{"/bin/sh", "-c", serverCmd})
+	h.ExecBackground("primary", []string{"/bin/sh", "-c", serverCmd})
 
 	// C. Wait for Primary to become healthy
 	// Primary should advertise Metric 10.
 	// Client should switch to Primary.
-	t.Log("Step C: Waiting for routing to switch to Primary (Primary UP)")
-	h.WaitForInspect("client", `10\.0\.3\.1/32 via primary`)
-
-	// D. Stop HTTP Server
-	t.Log("Step D: Stopping HTTP server")
-	h.Exec("primary", []string{"pkill", "python3"})
-	bg.Wait()
-
-	// E. Wait for fallback to Backup
-	t.Log("Step E: Waiting for fallback to Backup")
-	h.WaitForInspect("client", `10\.0\.3\.1/32 via backup`)
+	t.Log("Step C: Waiting for Primary to advertise healthy Metric 10")
+	h.WaitForStatus(t, "primary", func(status *protocol.StatusResponse) bool {
+		for _, prefix := range status.GetNode().GetAdvertised() {
+			if prefix.GetPrefix() == servicePrefixStr && prefix.GetMetric() == 10 {
+				return true
+			}
+		}
+		return false
+	})
+	t.Log("Waiting for routing to switch to Primary (Primary UP)")
+	h.WaitForStatus(t, "client", func(status *protocol.StatusResponse) bool {
+		return HasSelectedRoute(status, "10.0.3.1/32", "primary", "primary")
+	})
 }

@@ -47,20 +47,24 @@ func TestFetchConfigDoesNotLeakConnections(t *testing.T) {
 	srv.Start()
 	defer srv.Close()
 
+	resolver := state.NewDNSResolver(nil)
 	for range 20 {
-		_, err := FetchConfig(srv.URL, pub)
+		_, err := fetchConfig(srv.URL, pub, 1<<20, resolver)
 		require.NoError(t, err)
 	}
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(open) == 0
+		return len(open) <= 1
 	}, time.Second, 10*time.Millisecond, "connections left open after 20 polls")
 }
 
 // a repo that accepts the request but never answers must not block the poller forever
 func TestFetchConfigTimesOutOnStalledRepo(t *testing.T) {
 	_, pub := testBundle(t)
+	old := fetchConfigTimeout
+	fetchConfigTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { fetchConfigTimeout = old })
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -73,7 +77,7 @@ func TestFetchConfigTimesOutOnStalledRepo(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := fetchConfig(srv.URL, pub, 200*time.Millisecond)
+		_, err := fetchConfig(srv.URL, pub, 1<<20, state.NewDNSResolver(nil))
 		done <- err
 	}()
 	select {

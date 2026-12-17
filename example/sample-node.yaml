@@ -1,19 +1,15 @@
 key: 0NcrMcaS1tORCTA88L5ZPE+H6yUMV4e5vRp6iypnPW8=
 id: alice
 port: 57175 # Default: 57175 - UDP port that Nylon listens on
-mtu: 1420 # Default: 1420 - MTU for the Nylon TUN interface. Lower to 1280 if the path reports "message too long"
-fragment_mtu: 0 # Default: 0 - disabled. Set to e.g. 1400 to keep forwarded WireGuard UDP payloads under 1400 bytes
 
 # the following are optional
 use_system_routing: false # Default: false - all packets from peers will come out of the TUN interface
+no_tun: false # Default: false - userspace-only relay; requires no addresses/prefixes for this node in central.yaml
 no_net_configure: false # Default: false - do not configure system networking at all
-fwmark: 0 # Default: 0 (uses port value) - Linux fwmark for Nylon's WireGuard socket; enables policy routing that prevents loops when running alongside Tailscale or other VPNs
 log_path: "" # Default: "" - If set, Nylon will log to this file
 interface_name: "" # Default: "" - If set, Nylon will use this interface name instead of the default "nylon" or utunx on macOS
 dns_resolvers: [] # Default: [] - If set (e.g ["1.1.1.1:53"]), nylon will use these DNS resolvers for its own queries
-dist: # Optional: If set, Nylon will bootstrap central.yaml from this URL if it does not exist already
-  url: https://static.example.com/network1.nybundle
-  key: 7PaN6DmAayz4KnDnsXSXJH+Oy0TFGeoM4FEbQfLriVY=
+observability_addr: "" # e.g. "0.0.0.0:9090" - enables /metrics, /healthz, /readyz, and /discovery
 unexclude_ips: [] # split tunnel, subtracts from centrally excluded ip ranges
 exclude_ips: # split tunnel, adds to the centrally excluded ip ranges
   - 192.168.0.0/24 # e.g here, we exclude the local ip range

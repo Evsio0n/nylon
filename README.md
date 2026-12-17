@@ -4,6 +4,8 @@
 
 # nylon
 
+See the [migration and test notes](POC.md) for this fork before mixing versions.
+
 Nylon is a [Resilient Overlay Network](https://dl.acm.org/doi/10.1145/502034.502048) built from WireGuard, designed to be performant, secure, reliable, and most importantly, easy to use.
 
 <details>

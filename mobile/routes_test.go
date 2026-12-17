@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"github.com/encodeous/nylon/core"
 	"net/netip"
 	"testing"
 
@@ -9,11 +10,10 @@ import (
 )
 
 func TestBuildTunnelRoutes_NoExitNodeOmitsDefault(t *testing.T) {
-	routes := BuildTunnelRoutes(&state.State{
-		Env: &state.Env{
+	routes := BuildTunnelRoutes(&core.Nylon{
+		ConfigState: state.ConfigState{
 			LocalCfg: state.LocalCfg{Id: "ios-phone"},
 		},
-		Modules: map[string]state.NyModule{},
 	})
 
 	assert.NotContains(t, routes.IncludedRoutes, "0.0.0.0/0")
@@ -21,8 +21,8 @@ func TestBuildTunnelRoutes_NoExitNodeOmitsDefault(t *testing.T) {
 }
 
 func TestBuildTunnelRoutes_WithExitNodeIncludesDefaultAndExcludes(t *testing.T) {
-	routes := BuildTunnelRoutes(&state.State{
-		Env: &state.Env{
+	routes := BuildTunnelRoutes(&core.Nylon{
+		ConfigState: state.ConfigState{
 			LocalCfg: state.LocalCfg{
 				Id:         "ios-phone",
 				ExitNode:   "sz-iepl",
@@ -32,15 +32,14 @@ func TestBuildTunnelRoutes_WithExitNodeIncludesDefaultAndExcludes(t *testing.T) 
 				Routers: []state.RouterCfg{
 					{
 						NodeCfg: state.NodeCfg{Id: "sz-iepl"},
-						Endpoints: []*state.DynamicEndpoint{
-							state.NewDynamicEndpoint("39.108.107.3:57175"),
-							state.NewDynamicEndpoint("[2401:b60:b:2:300::107]:57175"),
+						Endpoints: []string{
+							"39.108.107.3:57175",
+							"[2401:b60:b:2:300::107]:57175",
 						},
 					},
 				},
 			},
 		},
-		Modules: map[string]state.NyModule{},
 	})
 
 	assert.Contains(t, routes.IncludedRoutes, "0.0.0.0/0")

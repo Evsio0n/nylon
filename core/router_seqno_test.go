@@ -9,8 +9,8 @@ import (
 )
 
 func TestRequestSeqnoDedupAcrossWraparound(t *testing.T) {
-	n := &NylonRouter{}
-	n.IO = make(map[state.NodeId]*IOPending)
+	n := &Nylon{RouterTunables: state.DefaultRouterTunables()}
+	n.router.IO = make(map[state.NodeId]*IOPending)
 	src := state.Source{NodeId: "s", Prefix: netip.MustParsePrefix("10.0.0.19/32")}
 	flush := func() int {
 		nio := n.GetNeighIO("b")
@@ -39,33 +39,12 @@ func TestRequestSeqnoDedupAcrossWraparound(t *testing.T) {
 	}
 }
 
-func TestPendingControlBundleProgress(t *testing.T) {
-	r := &NylonRouter{IO: make(map[state.NodeId]*IOPending)}
-	p := netip.MustParsePrefix("2001:db8::1/128")
-	src := state.Source{NodeId: "A", Prefix: p}
-	r.RequestSeqno("B", src, 65535, 64)
-	r.RequestSeqno("B", src, 0, 63)
-	r.RequestSeqno("B", src, 1, 62)
-	r.RequestSeqno("B", src, 65535, 64)
-	r.SendRouteUpdate("B", state.PubRoute{Source: src})
-	r.SendAckRetract("B", p)
-	r.SendAckRetract("B", p)
-	q := r.GetNeighIO("B")
-	for i := 0; i < 3; i++ {
-		bundle := q.nextBundle(1)
-		if len(bundle.Packets) != 1 {
-			t.Fatalf("step %d: expected one oversized message", i)
-		}
-		pkt := bundle.Packets[0]
-		switch i {
-		case 0:
-			assert.Equal(t, uint32(1), pkt.GetSeqnoRequestOp().GetSeqno())
-		case 1:
-			assert.NotNil(t, pkt.GetRouteOp())
-		case 2:
-			want, _ := p.MarshalBinary()
-			assert.Equal(t, want, pkt.GetAckRetractOp().GetPrefix())
-		}
+func TestPendingSeqnoAcrossWrap(t *testing.T) {
+	n := &Nylon{RouterTunables: state.DefaultRouterTunables()}
+	n.router.IO = make(map[state.NodeId]*IOPending)
+	src := state.Source{NodeId: "a", Prefix: netip.MustParsePrefix("2001:db8::1/128")}
+	for _, seq := range []uint16{65535, 0, 1, 65535} {
+		n.RequestSeqno("b", src, seq, 64)
 	}
-	assert.Empty(t, q.nextBundle(1).Packets)
+	assert.Equal(t, uint16(1), n.GetNeighIO("b").SeqnoReq[src].V1)
 }

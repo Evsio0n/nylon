@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/encodeous/nylon/polyamide/device"
+	"github.com/encodeous/polyamide-wireguard-go/device"
 )
 
 func perfFragment(id uint64, total, offset int, chunk []byte) []byte {

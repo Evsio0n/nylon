@@ -1,31 +1,43 @@
 package core
 
-import (
-	"github.com/encodeous/nylon/state"
-)
+import "time"
 
-func nylonGc(s *state.State) error {
+func nylonGc(n *Nylon) error {
+	n.gcFragments(time.Now())
+	activeAddresses := make(map[string]struct{})
+	for _, neigh := range n.RouterState.Neighbours {
+		for _, endpoint := range neigh.Eps {
+			link := endpoint.AsNylonEndpoint()
+			if link.IsActive() {
+				activeAddresses[link.Address] = struct{}{}
+			}
+		}
+	}
+
 	// scan for dead links
-	for _, neigh := range s.Neighbours {
+	for _, neigh := range n.RouterState.Neighbours {
 		// filter dplinks
-		n := 0
+		count := 0
 		for _, x := range neigh.Eps {
 			x := x.AsNylonEndpoint()
 			if !x.IsActive() {
-				x.DynEP.Clear()
+				if _, activeElsewhere := activeAddresses[x.Address]; !activeElsewhere {
+					n.EndpointResolver.Expire(x.Address)
+				}
 			}
 			if x.IsAlive() {
-				neigh.Eps[n] = x
-				n++
+				neigh.Eps[count] = x
+				count++
 			} else {
-				s.Log.Debug("removed dead endpoint", "ep", x.DynEP.String(), "to", neigh.Id)
+				n.Log.Debug("removed dead endpoint", "ep", x.Address, "to", neigh.Id)
 			}
 		}
-		neigh.Eps = neigh.Eps[:n]
+		neigh.Eps = neigh.Eps[:count]
 	}
+	n.pruneLinks()
+	n.publishLinks()
 
-	r := Get[*NylonRouter](s)
-	err := r.GcRouter(s)
+	err := n.GcRouter()
 	if err != nil {
 		return err
 	}

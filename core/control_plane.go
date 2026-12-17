@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
 	"time"
 
 	"github.com/encodeous/nylon/state"
@@ -31,13 +32,12 @@ const (
 // ControlPlane is a NyModule that exposes a REST API + WebSocket
 // for inspecting and managing nylon mesh state.
 type ControlPlane struct {
-	env          *state.Env
-	server       *http.Server
-	meshServerMu sync.Mutex
-	meshServer   *http.Server
-	meshDone     chan struct{}
-	trace        *NylonTrace
-	wsClients    wsClientSet
+	env    *Nylon
+	server *http.Server
+
+	meshDone  chan struct{}
+	trace     *NylonTrace
+	wsClients wsClientSet
 }
 
 // wsClientSet tracks active WebSocket connections for clean shutdown.
@@ -146,8 +146,10 @@ type APIResponse struct {
 
 // --- ControlPlane NyModule implementation ---
 
-func (cp *ControlPlane) Init(s *state.State) error {
-	cp.env = s.Env
+func (cp *ControlPlane) Init(s *Nylon) error {
+	cp.env = s
+	cp.trace = s.Trace
+
 	cp.wsClients = wsClientSet{clients: make(map[*websocket.Conn]struct{})}
 
 	addr := defaultControlPlaneAddr
@@ -209,18 +211,20 @@ func (cp *ControlPlane) Init(s *state.State) error {
 		}
 	}()
 
-	// Also listen on mesh interface IP so other nodes can query our API
-	// Must be delayed because WG interface hasn't been created yet at Init time
+	// Peers can read topology. Keep management operations on loopback.
 	cp.meshDone = make(chan struct{})
 	go func() {
 		defer close(cp.meshDone)
-		cp.listenMeshDelayed(s, handler)
+		mesh := http.NewServeMux()
+		mesh.HandleFunc("GET "+apiV1Prefix+"/status", cp.handleStatus)
+		mesh.HandleFunc("GET "+apiV1Prefix+"/neighbours", cp.handleNeighbours)
+		cp.listenMeshDelayed(s, mesh)
 	}()
 
 	return nil
 }
 
-func (cp *ControlPlane) Cleanup(s *state.State) error {
+func (cp *ControlPlane) Cleanup(s *Nylon) error {
 	// Close all WebSocket clients first
 	cp.wsClients.closeAll()
 
@@ -233,16 +237,6 @@ func (cp *ControlPlane) Cleanup(s *state.State) error {
 		cancel()
 	}
 
-	cp.meshServerMu.Lock()
-	meshServer := cp.meshServer
-	cp.meshServerMu.Unlock()
-	if meshServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := meshServer.Shutdown(ctx); shutdownErr == nil && err != nil {
-			shutdownErr = err
-		}
-		cancel()
-	}
 	if cp.meshDone != nil {
 		select {
 		case <-cp.meshDone:
@@ -260,7 +254,7 @@ func (cp *ControlPlane) Cleanup(s *state.State) error {
 func (cp *ControlPlane) handleStatus(w http.ResponseWriter, r *http.Request) {
 	resp := StatusResponse{
 		NodeId:     string(cp.env.LocalCfg.Id),
-		IsRouter:   cp.env.IsRouter(cp.env.LocalCfg.Id),
+		IsRouter:   cp.env.configView.Load().IsRouter(cp.env.LocalCfg.Id),
 		IsExitNode: cp.env.LocalCfg.AdvertiseExitNode,
 	}
 	writeJSON(w, resp)
@@ -268,10 +262,10 @@ func (cp *ControlPlane) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (cp *ControlPlane) handleNodes(w http.ResponseWriter, r *http.Request) {
 	nodes := make([]NodeInfo, 0)
-	for _, n := range cp.env.Routers {
+	for _, n := range cp.env.configView.Load().Routers {
 		nodes = append(nodes, nodeCfgToInfo(n.NodeCfg, true))
 	}
-	for _, n := range cp.env.Clients {
+	for _, n := range cp.env.configView.Load().Clients {
 		nodes = append(nodes, nodeCfgToInfo(n.NodeCfg, false))
 	}
 	writeJSON(w, nodes)
@@ -279,9 +273,10 @@ func (cp *ControlPlane) handleNodes(w http.ResponseWriter, r *http.Request) {
 
 func (cp *ControlPlane) handleRoutes(w http.ResponseWriter, r *http.Request) {
 	result := make(chan []RouteInfo, 1)
-	cp.env.Dispatch(func(s *state.State) error {
-		routes := make([]RouteInfo, 0, len(s.Routes))
-		for prefix, route := range s.Routes {
+	cp.env.Dispatch(func() error {
+		s := cp.env
+		routes := make([]RouteInfo, 0, len(s.RouterState.Routes))
+		for prefix, route := range s.RouterState.Routes {
 			ri := RouteInfo{
 				Prefix:   prefix.String(),
 				NextHop:  string(route.Nh),
@@ -311,9 +306,10 @@ func (cp *ControlPlane) handleRoutes(w http.ResponseWriter, r *http.Request) {
 
 func (cp *ControlPlane) handleNeighbours(w http.ResponseWriter, r *http.Request) {
 	result := make(chan []NeighbourInfo, 1)
-	cp.env.Dispatch(func(s *state.State) error {
-		neighbours := make([]NeighbourInfo, 0, len(s.Neighbours))
-		for _, n := range s.Neighbours {
+	cp.env.Dispatch(func() error {
+		s := cp.env
+		neighbours := make([]NeighbourInfo, 0, len(s.RouterState.Neighbours))
+		for _, n := range s.RouterState.Neighbours {
 			ni := NeighbourInfo{
 				Id: string(n.Id),
 			}
@@ -328,11 +324,8 @@ func (cp *ControlPlane) handleNeighbours(w http.ResponseWriter, r *http.Request)
 					Metric:   nep.Metric(),
 					IsRemote: nep.IsRemote(),
 				}
-				ei.Address = nep.DynEP.String()
-				ap, err := nep.DynEP.Get()
-				if err == nil {
-					ei.Resolved = ap.String()
-				}
+				ei.Address = nep.Address
+				ei.Resolved = nep.Address
 				ni.Endpoints = append(ni.Endpoints, ei)
 			}
 			routes := make([]string, 0, len(n.Routes))
@@ -360,9 +353,10 @@ func (cp *ControlPlane) handleNeighbours(w http.ResponseWriter, r *http.Request)
 
 func (cp *ControlPlane) handlePrefixes(w http.ResponseWriter, r *http.Request) {
 	result := make(chan []PrefixInfo, 1)
-	cp.env.Dispatch(func(s *state.State) error {
-		prefixes := make([]PrefixInfo, 0, len(s.Advertised))
-		for prefix, adv := range s.Advertised {
+	cp.env.Dispatch(func() error {
+		s := cp.env
+		prefixes := make([]PrefixInfo, 0, len(s.RouterState.Advertised))
+		for prefix, adv := range s.RouterState.Advertised {
 			pi := PrefixInfo{
 				Prefix:   prefix.String(),
 				RouterId: string(adv.NodeId),
@@ -400,10 +394,11 @@ func (cp *ControlPlane) handlePrefixes(w http.ResponseWriter, r *http.Request) {
 
 func (cp *ControlPlane) handleForward(w http.ResponseWriter, r *http.Request) {
 	result := make(chan []ForwardEntry, 1)
-	cp.env.Dispatch(func(s *state.State) error {
-		router := Get[*NylonRouter](s)
+	cp.env.Dispatch(func() error {
+		s := cp.env
+		router := s
 		entries := make([]ForwardEntry, 0)
-		for prefix, entry := range router.ForwardTable.All() {
+		for prefix, entry := range router.router.Tables.Load().Forward.All() {
 			entries = append(entries, ForwardEntry{
 				Prefix:  prefix.String(),
 				NextHop: string(entry.Nh),
@@ -426,8 +421,9 @@ func (cp *ControlPlane) handleForward(w http.ResponseWriter, r *http.Request) {
 
 func (cp *ControlPlane) handleSysRoutes(w http.ResponseWriter, r *http.Request) {
 	result := make(chan []string, 1)
-	cp.env.Dispatch(func(s *state.State) error {
-		router := Get[*NylonRouter](s)
+	cp.env.Dispatch(func() error {
+		s := cp.env
+		router := s
 		sysRoutes := router.ComputeSysRouteTable()
 		routes := make([]string, 0, len(sysRoutes))
 		for _, p := range sysRoutes {
@@ -448,39 +444,36 @@ func (cp *ControlPlane) handleSysRoutes(w http.ResponseWriter, r *http.Request) 
 
 // --- Phase 2: Write operation handlers ---
 
-// handleReload triggers a config reload by setting Updating and cancelling the context.
-// The Bootstrap loop in entrypoint.go will re-read configs and restart.
+// Reload uses the same live reconciliation as IPC and distribution.
 func (cp *ControlPlane) handleReload(w http.ResponseWriter, r *http.Request) {
-	if cp.env.Stopping.Load() {
-		writeError(w, http.StatusConflict, "node is shutting down")
+	cfg, err := readCentralConfig(cp.env.ConfigPath)
+	if err != nil {
+		writeError(w, 400, err.Error())
 		return
 	}
-	if !cp.env.Updating.CompareAndSwap(false, true) {
-		writeError(w, http.StatusConflict, "reload already in progress")
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	result, err := NewDispatchFuture(cp.env, func() (ApplyResult, error) { return cp.env.ApplyCentralConfig(cfg) }).Await(ctx)
+	if err != nil {
+		writeError(w, 409, fmt.Sprintf("%s: %v", result, err))
 		return
 	}
-
-	cp.env.Log.Info("control plane: config reload triggered via API")
-	cp.env.Cancel(fmt.Errorf("config reload triggered via control plane API"))
-
-	writeJSON(w, APIResponse{
-		Success: true,
-		Message: "reload initiated, node will restart with updated config",
-	})
+	writeJSON(w, APIResponse{Success: true, Message: string(result)})
 }
 
 // handleFlushRoutes triggers a full route table update to all neighbours.
 func (cp *ControlPlane) handleFlushRoutes(w http.ResponseWriter, r *http.Request) {
-	if cp.env.Stopping.Load() {
+	if cp.env.Context.Err() != nil {
 		writeError(w, http.StatusConflict, "node is shutting down")
 		return
 	}
 
 	result := make(chan string, 1)
-	cp.env.Dispatch(func(s *state.State) error {
-		router := Get[*NylonRouter](s)
+	cp.env.Dispatch(func() error {
+		s := cp.env
+		router := s
 		FullTableUpdate(s.RouterState, router)
-		neighCount := len(router.IO)
+		neighCount := len(router.router.IO)
 		result <- fmt.Sprintf("flushed full route table to %d neighbours", neighCount)
 		return nil
 	})
@@ -499,14 +492,6 @@ func (cp *ControlPlane) handleFlushRoutes(w http.ResponseWriter, r *http.Request
 // --- Phase 2: WebSocket handler ---
 
 func (cp *ControlPlane) handleWebSocket(ws *websocket.Conn) {
-	// Resolve NylonTrace at first use (module may init after ControlPlane)
-	if cp.trace == nil {
-		cp.env.Dispatch(func(s *state.State) error {
-			cp.trace = Get[*NylonTrace](s)
-			return nil
-		})
-	}
-
 	cp.wsClients.add(ws)
 	defer func() {
 		cp.wsClients.remove(ws)
@@ -619,71 +604,37 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 
 // listenMeshDelayed waits for the WireGuard interface to come up, then binds
 // the control plane on the node's mesh prefix address.
-func (cp *ControlPlane) listenMeshDelayed(s *state.State, handler http.Handler) {
-	node := s.Env.TryGetNode(s.Env.LocalCfg.Id)
-	if node == nil {
-		return
-	}
-
-	var meshAddr string
-	for _, pfx := range node.Prefixes {
-		addr := pfx.GetPrefix().Addr()
-		if addr.IsValid() {
-			meshAddr = netip.AddrPortFrom(addr, defaultControlPlanePort).String()
-			break
+func (cp *ControlPlane) listenMeshDelayed(s *Nylon, handler http.Handler) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var running *http.Server
+	defer func() {
+		if running != nil {
+			_ = running.Close()
 		}
-	}
-	if meshAddr == "" {
-		return
-	}
-
-	// Retry binding — WG interface may not exist yet
-	var ln net.Listener
-	var err error
-	for attempt := 0; attempt < 30; attempt++ {
-		if s.Context.Err() != nil {
-			return
+	}()
+	for s.Context.Err() == nil {
+		addr := cp.resolveNodeAddr(string(s.LocalCfg.Id))
+		if running != nil && running.Addr != addr {
+			_ = running.Close()
+			running = nil
 		}
-		ln, err = net.Listen("tcp", meshAddr)
-		if err == nil {
-			break
+		if running == nil && addr != "" {
+			if ln, err := net.Listen("tcp", addr); err == nil {
+				srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+				running = srv
+				go func() {
+					if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+						s.Log.Error("mesh listener failed", "error", err)
+					}
+				}()
+			}
 		}
 		select {
 		case <-s.Context.Done():
 			return
-		case <-time.After(1 * time.Second):
+		case <-ticker.C:
 		}
-	}
-	if err != nil {
-		s.Log.Warn("control plane: mesh listener gave up", "addr", meshAddr, "error", err)
-		return
-	}
-
-	srv := &http.Server{
-		Addr:              meshAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       30 * time.Second,
-	}
-	cp.meshServerMu.Lock()
-	if s.Context.Err() != nil {
-		cp.meshServerMu.Unlock()
-		_ = ln.Close()
-		return
-	}
-	cp.meshServer = srv
-	cp.meshServerMu.Unlock()
-	defer func() {
-		cp.meshServerMu.Lock()
-		if cp.meshServer == srv {
-			cp.meshServer = nil
-		}
-		cp.meshServerMu.Unlock()
-	}()
-
-	s.Log.Info("control plane mesh listener started", "addr", meshAddr)
-	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		s.Log.Error("control plane mesh listener error", "error", err)
 	}
 }
 
@@ -736,7 +687,7 @@ func (cp *ControlPlane) handleTopology(w http.ResponseWriter, r *http.Request) {
 	// Add self
 	nodeMap[myID] = topoNode{
 		ID:         myID,
-		IsRouter:   cp.env.IsRouter(state.NodeId(myID)),
+		IsRouter:   cp.env.configView.Load().IsRouter(state.NodeId(myID)),
 		IsExitNode: cp.env.LocalCfg.AdvertiseExitNode,
 		IsSelf:     true,
 	}
@@ -747,10 +698,11 @@ func (cp *ControlPlane) handleTopology(w http.ResponseWriter, r *http.Request) {
 		BestMetric uint32
 	}
 	neighResult := make(chan []ownNeigh, 1)
-	cp.env.Dispatch(func(s *state.State) error {
+	cp.env.Dispatch(func() error {
+		s := cp.env
 		var list []ownNeigh
-		for _, n := range s.Neighbours {
-			on := ownNeigh{Id: string(n.Id)}
+		for _, n := range s.RouterState.Neighbours {
+			on := ownNeigh{Id: string(n.Id), BestMetric: state.INF}
 			best := n.BestEndpoint()
 			if best != nil {
 				on.BestMetric = best.Metric()
@@ -771,7 +723,7 @@ func (cp *ControlPlane) handleTopology(w http.ResponseWriter, r *http.Request) {
 
 	for _, nb := range ownNeighs {
 		if nb.BestMetric >= state.INF { // unreachable (Babel infinity)
-			nodeMap[nb.Id] = topoNode{ID: nb.Id, IsRouter: cp.env.IsRouter(state.NodeId(nb.Id))}
+			nodeMap[nb.Id] = topoNode{ID: nb.Id, IsRouter: cp.env.configView.Load().IsRouter(state.NodeId(nb.Id))}
 			continue
 		}
 		edgeKey := myID + "-" + nb.Id
@@ -779,7 +731,7 @@ func (cp *ControlPlane) handleTopology(w http.ResponseWriter, r *http.Request) {
 			visited[edgeKey] = true
 			allEdges = append(allEdges, topoEdge{From: myID, To: nb.Id, Metric: nb.BestMetric})
 		}
-		nodeMap[nb.Id] = topoNode{ID: nb.Id, IsRouter: cp.env.IsRouter(state.NodeId(nb.Id))}
+		nodeMap[nb.Id] = topoNode{ID: nb.Id, IsRouter: cp.env.configView.Load().IsRouter(state.NodeId(nb.Id))}
 	}
 
 	// Query each known node's API via mesh network for their neighbour view
@@ -819,7 +771,7 @@ func (cp *ControlPlane) handleTopology(w http.ResponseWriter, r *http.Request) {
 		for _, nb := range topo.Neighbours {
 			if nb.BestMetric >= state.INF { // unreachable
 				if _, exists := nodeMap[nb.ID]; !exists {
-					nodeMap[nb.ID] = topoNode{ID: nb.ID, IsRouter: cp.env.IsRouter(state.NodeId(nb.ID))}
+					nodeMap[nb.ID] = topoNode{ID: nb.ID, IsRouter: cp.env.configView.Load().IsRouter(state.NodeId(nb.ID))}
 				}
 				continue
 			}
@@ -831,7 +783,7 @@ func (cp *ControlPlane) handleTopology(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if _, exists := nodeMap[nb.ID]; !exists {
-				nodeMap[nb.ID] = topoNode{ID: nb.ID, IsRouter: cp.env.IsRouter(state.NodeId(nb.ID))}
+				nodeMap[nb.ID] = topoNode{ID: nb.ID, IsRouter: cp.env.configView.Load().IsRouter(state.NodeId(nb.ID))}
 			}
 
 			if !queried[nb.ID] {
@@ -911,11 +863,19 @@ func (cp *ControlPlane) queryNodeTopology(ctx context.Context, addr string) *nei
 
 // resolveNodeAddr returns the mesh IP:port for a given node ID.
 func (cp *ControlPlane) resolveNodeAddr(nodeId string) string {
-	node := cp.env.TryGetNode(state.NodeId(nodeId))
+	node := cp.env.configView.Load().TryGetNode(state.NodeId(nodeId))
 	if node == nil {
 		return ""
 	}
+	for _, addr := range node.Addresses {
+		if addr.IsValid() && !addr.IsUnspecified() {
+			return netip.AddrPortFrom(addr, defaultControlPlanePort).String()
+		}
+	}
 	for _, pfx := range node.Prefixes {
+		if !pfx.GetPrefix().IsSingleIP() {
+			continue
+		}
 		addr := pfx.GetPrefix().Addr()
 		if addr.IsValid() {
 			return netip.AddrPortFrom(addr, defaultControlPlanePort).String()

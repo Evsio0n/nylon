@@ -14,9 +14,6 @@ import (
 )
 
 func TestPrefixHealthSerialization(t *testing.T) {
-	threeFails := 3
-	tenSecond := 10 * time.Second
-	fiveSecond := 5 * time.Second
 	tests := []struct {
 		name    string
 		wrapper PrefixHealthWrapper
@@ -41,8 +38,8 @@ metric: 100
 				PrefixHealth: &PingPrefixHealth{
 					Prefix:      netip.MustParsePrefix("192.168.1.0/24"),
 					Addr:        netip.MustParseAddr("8.8.8.8"),
-					MaxFailures: &threeFails,
-					Delay:       &tenSecond,
+					MaxFailures: new(3),
+					Delay:       new(10 * time.Second),
 				},
 			},
 			yamlStr: `type: ping
@@ -58,7 +55,7 @@ delay: 10s
 				PrefixHealth: &HTTPPrefixHealth{
 					Prefix: netip.MustParsePrefix("172.16.0.0/16"),
 					URL:    "http://example.com/health",
-					Delay:  &fiveSecond,
+					Delay:  new(5 * time.Second),
 				},
 			},
 			yamlStr: `type: http
@@ -118,6 +115,20 @@ delay: 5s
 	}
 }
 
+func TestHTTPPrefixHealthMetricOverridePreservesFailures(t *testing.T) {
+	monitor := &httpPrefixHealthMonitor{hasMetricOverride: true, metricOverride: 10}
+	for _, metric := range []uint32{INF, 250, INF} {
+		monitor.lastMetric.Store(metric)
+		want := uint32(10)
+		if metric == INF {
+			want = INF
+		}
+		if got := monitor.GetMetric(); got != want {
+			t.Fatalf("health metric %d: got %d, want %d", metric, got, want)
+		}
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -148,13 +159,11 @@ func TestHTTPPrefixHealthClosesResponseBody(t *testing.T) {
 					}, nil
 				}),
 			}
-			health := &HTTPPrefixHealth{
-				Prefix: netip.MustParsePrefix("172.16.0.0/16"),
-				URL:    "http://example.com/health",
-			}
+			prefix := netip.MustParsePrefix("172.16.0.0/16")
+			url := "http://example.com/health"
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-			health.checkHTTP(logger, client)
+			checkHTTPPrefix(logger, client, prefix, url)
 
 			assert.True(t, body.closed)
 		})
