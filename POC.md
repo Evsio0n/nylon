@@ -8,7 +8,7 @@
 
 ```sh
 go build -o nylon .
-./nylon verify -c central.yaml -n node.yaml
+./nylon verify central.yaml --node node.yaml
 ./nylon run -c central.yaml -n node.yaml
 ```
 
