@@ -208,12 +208,8 @@ func TestPassiveRoaming(t *testing.T) {
 
 	execClient("ip link add dev wg0 type wireguard")
 	execClient("ip address add dev wg0 10.0.0.4/32")
-	// Keep the key owner-only and out of the logged client commands.
-	setKey := fmt.Sprintf(`set -eu
-key=$(mktemp)
-trap 'rm -f "$key"' EXIT
-echo '%s' > "$key"
-wg set wg0 private-key "$key"`, privKeyStr)
+	// Pass the ephemeral key over a pipe without logging it or writing it to disk.
+	setKey := fmt.Sprintf("printf '%%s\\n' '%s' | wg set wg0 private-key /dev/stdin", privKeyStr)
 	if _, _, err := h.Exec("client-4", []string{"/bin/sh", "-c", setKey}); err != nil {
 		t.Fatalf("Failed to configure client private key: %v", err)
 	}
