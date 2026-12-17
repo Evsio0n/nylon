@@ -372,15 +372,8 @@ func (s *StdNetBind) Send(bufs [][]byte, endpoint Endpoint) error {
 	defer s.putMessages(msgs)
 	ua := s.udpAddrPool.Get().(*net.UDPAddr)
 	defer s.udpAddrPool.Put(ua)
-	if is6 {
-		as16 := endpoint.DstIP().As16()
-		copy(ua.IP, as16[:])
-		ua.IP = ua.IP[:16]
-	} else {
-		as4 := endpoint.DstIP().As4()
-		copy(ua.IP, as4[:])
-		ua.IP = ua.IP[:4]
-	}
+	// A pooled address may still have length 4 from a previous IPv4 send.
+	setPooledIP(ua, endpoint.DstIP())
 	ua.Port = int(endpoint.(*StdNetEndpoint).Port())
 	var (
 		retried bool
@@ -552,4 +545,9 @@ func splitCoalescedMessages(msgs []ipv6.Message, firstMsgAt int, getGSO getGSOFu
 		}
 	}
 	return n, nil
+}
+
+func setPooledIP(ua *net.UDPAddr, ip netip.Addr) {
+	ua.IP = ua.IP[:ip.BitLen()/8]
+	copy(ua.IP, ip.AsSlice())
 }
