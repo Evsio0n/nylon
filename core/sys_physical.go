@@ -4,95 +4,55 @@ package core
 
 import (
 	"fmt"
+	"net"
 	"runtime"
-	"strings"
 
-	"github.com/encodeous/nylon/polyamide/conn"
-	"github.com/encodeous/nylon/polyamide/device"
-	"github.com/encodeous/nylon/polyamide/tun"
-	"github.com/encodeous/nylon/state"
+	"github.com/encodeous/nylon/ipc"
+	"github.com/encodeous/nylon/polyamide"
+
+	"github.com/encodeous/polyamide-wireguard-go/tun"
 )
 
-func NewWireGuardDevice(s *state.State, n *Nylon) (dev *device.Device, tunDevice tun.Device, realItf string, err error) {
-	itfName := s.InterfaceName // attempt to name the interface
-
-	var tdev tun.Device
-	isMobile, _ := s.AuxConfig["isMobile"].(bool)
-	mtu := s.LocalCfg.EffectiveMTU()
-
-	// Check for pre-created TUN device (mobile / NetworkExtension)
-	if preTUN, ok := s.AuxConfig["tunDevice"].(tun.Device); ok {
-		tdev = preTUN
+func newDefaultRuntime(n *Nylon) (Runtime, error) {
+	name := n.InterfaceName
+	if runtime.GOOS == "darwin" && !n.NoTun {
+		name = "utun"
+	}
+	var tunDev tun.Device
+	var err error
+	if injected, ok := n.AuxConfig["tunDevice"].(tun.Device); ok {
+		tunDev = injected
+	} else if n.NoTun {
+		tunDev = tun.NewDummyDevice(name)
 	} else {
-		if runtime.GOOS == "darwin" {
-			itfName = "utun"
-		}
-		tdev, err = tun.CreateTUN(itfName, mtu)
+		tunDev, err = tun.CreateTUN(name, n.LocalCfg.EffectiveMTU())
 		if err != nil {
-			return nil, nil, "", fmt.Errorf("failed to create TUN: %v. Check if an interface with the name nylon exists already", err)
+			return Runtime{}, fmt.Errorf("failed to create TUN: %w. Check if an interface with the name %s exists already", err, name)
 		}
 	}
-
-	realInterfaceName, err := tdev.Name()
-	if err == nil {
-		itfName = realInterfaceName
+	transport, err := NewWireGuardTransport(n, nil)
+	if err != nil {
+		tunDev.Close()
+		return Runtime{}, err
 	}
-
-	// setup WireGuard
-	dev = device.NewDevice(tdev, conn.NewDefaultBind(), &device.Logger{
-		Verbosef: func(format string, args ...any) {
-			if state.DBG_log_wireguard {
-				s.Log.Debug(fmt.Sprintf(format, args...))
-			}
-		},
-		Errorf: func(format string, args ...any) {
-			if strings.Contains(format, "Failed to send PolySock packets") {
-				return
-			}
-			s.Log.Error(fmt.Sprintf(format, args...))
-		},
-	})
-
-	// Apply mobile-specific WireGuard quirks
-	if isMobile {
-		dev.DisableSomeRoamingForBrokenMobileSemantics()
+	actual, err := tunDev.Name()
+	var listener net.Listener
+	if err == nil && n.AuxConfig["isMobile"] != true {
+		// named after nylon's interface, not the OS's (utunN on macOS), so `nylon -i <name>` finds it
+		listener, err = ipc.Listen(n.InterfaceName)
 	}
-
-	// start uapi for wg command (skip on mobile)
-	if !isMobile {
-		n.wgUapi, err = InitUAPI(s.Env, itfName)
-		if err != nil {
-			return nil, nil, "", err
-		}
-
-		if n.wgUapi != nil {
-			go func() {
-				for s.Context.Err() == nil {
-					accept, err := n.wgUapi.Accept()
-					if err != nil {
-						s.Env.Log.Debug(err.Error())
-						continue
-					}
-					go dev.IpcHandle(accept)
-				}
-			}()
-		}
+	if err != nil {
+		tunDev.Close()
+		transport.Close()
+		return Runtime{}, err
 	}
-
-	if actualMTU, err := tdev.MTU(); err == nil {
-		mtu = actualMTU
+	if listener != nil {
+		n.ipc = &ipcServer{listener: listener}
 	}
-	s.Log.Info("Created WireGuard interface", "name", itfName, "mobile", isMobile, "mtu", mtu)
-	return dev, tdev, itfName, nil
-}
-
-func CleanupWireGuardDevice(s *state.State, n *Nylon) error {
-	n.Device.Close()
-	if n.wgUapi != nil {
-		err := n.wgUapi.Close()
-		if err != nil {
-			return err
-		}
+	if n.NoTun {
+		n.Log.Info("Created userspace-only WireGuard device", "name", actual)
+	} else {
+		n.Log.Info("Created WireGuard interface", "name", actual)
 	}
-	return nil
+	return Runtime{Transports: []polyamide.Transport{transport}, TUN: tunDev}, nil
 }

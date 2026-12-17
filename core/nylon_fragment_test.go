@@ -3,7 +3,7 @@ package core
 import (
 	"testing"
 
-	"github.com/encodeous/nylon/polyamide/device"
+	"github.com/encodeous/polyamide-wireguard-go/device"
 	"github.com/stretchr/testify/assert"
 )
 

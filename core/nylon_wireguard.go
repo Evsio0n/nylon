@@ -1,277 +1,253 @@
 package core
 
 import (
-	"bufio"
-	"cmp"
-	"encoding/hex"
+	"errors"
 	"fmt"
-	"net"
 	"net/netip"
+	"runtime"
 	"slices"
-	"time"
 
-	"github.com/encodeous/nylon/polyamide/conn"
-	"github.com/encodeous/nylon/polyamide/device"
+	"github.com/encodeous/nylon/polyamide"
 	"github.com/encodeous/nylon/state"
 )
 
-func (n *Nylon) initWireGuard(s *state.State) error {
-	dev, tdev, itfName, err := NewWireGuardDevice(s, n)
-	if err != nil {
-		return err
-	}
-
-	err = dev.Up()
-	if err != nil {
-		return err
-	}
-
-	n.Device = dev
-	n.Tun = tdev
-	n.itfName = itfName
-
-	fwmark := s.Fwmark
-	if fwmark == 0 {
-		fwmark = uint32(s.Port)
-	}
-	n.fwmark = fwmark
-
-	n.InstallTC(s)
-	s.Log.Info("installed nylon traffic control filter for polysock")
-
-	dev.IpcHandler["get=nylon\n"] = func(writer *bufio.ReadWriter) error {
-		return HandleNylonIPCGet(s, writer)
-	}
-
-	// TODO: fully convert to code-based api
-	err = dev.IpcSet(
-		fmt.Sprintf(
-			`private_key=%s
-listen_port=%d
-fwmark=%d
-`,
-			hex.EncodeToString(s.Key[:]),
-			s.Port,
-			fwmark,
-		),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to configure wg device: %v", err)
-	}
-
-	// add peers
-	peers := s.GetPeers(s.Id)
-	for _, peer := range peers {
-		s.Log.Debug("adding", "peer", peer)
-		ncfg := s.GetNode(peer)
-		wgPeer, err := dev.NewPeer(device.NoisePublicKey(ncfg.PubKey))
+func (n *Nylon) initTransport() error {
+	if len(n.Transports) == 0 {
+		rt, err := newDefaultRuntime(n)
 		if err != nil {
 			return err
 		}
-		if s.IsClient(peer) {
-			wgPeer.SetPreferRoaming(true)
+		if err := rt.validate(); err != nil {
+			rt.close()
+			return err
 		}
-
-		// seed initial endpoints
-		if s.IsClient(peer) {
-			wgPeer.Start()
-			continue
-		}
-		rcfg := s.GetRouter(peer)
-		endpoints := make([]conn.Endpoint, 0)
-		for _, nep := range rcfg.Endpoints {
-			ap, err := nep.Get()
-			if err != nil {
-				continue
-			}
-			if !endpointIsLocallyRoutable(ap) {
-				continue
-			}
-			endpoint, err := n.Device.Bind().ParseEndpoint(ap.String())
-			if err != nil {
-				return fmt.Errorf("peer %s: invalid endpoint %q: %w", peer, ap.String(), err)
-			}
-			endpoints = append(endpoints, endpoint)
-		}
-		wgPeer.SetEndpoints(endpoints)
-
-		wgPeer.Start()
+		n.useRuntime(rt)
 	}
-
+	name, err := n.Tun.Name()
+	if err != nil {
+		return err
+	}
+	n.Interface = name
+	// Nodes that fail to sync are retried by the reconciliation task below.
+	if err := n.SyncTransport(); err != nil {
+		n.Log.Warn("initial transport sync incomplete; will retry", "err", err)
+	}
+	n.applyTUNMTU()
+	for _, transport := range n.Transports {
+		if err := transport.Start(n.Context, n.transportHooks()); err != nil {
+			return err
+		}
+	}
+	if n.ipc != nil {
+		n.ipc.serve(n)
+	}
+	n.startTUNReader()
+	n.watchTUNEvents()
 	// configure system networking
 
 	// run pre-up commands
-	for _, cmd := range s.PreUp {
-		err = ExecSplit(s.Log, cmd)
+	n.systemConfigured = true
+	for _, cmd := range n.PreUp {
+		err = ExecSplit(n.Log, cmd)
 		if err != nil {
-			s.Log.Error("failed to run pre-up command", "err", err)
+			n.Log.Error("failed to run pre-up command", "err", err)
 		}
 	}
 
-	if !s.NoNetConfigure {
-		for _, addr := range s.GetRouter(s.Id).Addresses {
-			err := ConfigureAlias(s.Log, itfName, addr)
+	if !n.NoNetConfigure && !n.NoTun {
+		for _, addr := range n.GetRouter(n.LocalCfg.Id).Addresses {
+			err := ConfigureAlias(n.Log, n.Interface, addr)
 			if err != nil {
-				s.Log.Error("failed to configure alias", "err", err)
+				n.Log.Error("failed to configure alias", "err", err)
+			} else if !slices.Contains(n.AppliedSystem.Aliases, addr) {
+				n.AppliedSystem.Aliases = append(n.AppliedSystem.Aliases, addr)
 			}
 		}
 
-		err = InitInterface(s.Log, itfName, fwmark)
+		err = InitInterface(n.Log, n.Interface)
 		if err != nil {
 			return err
 		}
-
-		if s.LocalCfg.AdvertiseExitNode {
-			err = SetupExitNode(s.Log, itfName, s.GetPrefixes())
-			if err != nil {
-				s.Log.Error("failed to setup exit node", "err", err)
-			}
-		}
 	}
 
+	if !n.NoNetConfigure && !n.NoTun {
+		if err := n.initPolicy(); err != nil {
+			return err
+		}
+		if err := n.syncNAT(); err != nil {
+			return err
+		}
+	}
 	// run post-up commands
-	for _, cmd := range s.PostUp {
-		err = ExecSplit(s.Log, cmd)
+	for _, cmd := range n.PostUp {
+		err = ExecSplit(n.Log, cmd)
 		if err != nil {
-			s.Log.Error("failed to run post-up command", "err", err)
+			n.Log.Error("failed to run post-up command", "err", err)
 		}
 	}
 
-	// init wireguard related tasks
-	s.RepeatTask(UpdateWireGuard, state.ProbeDelay)
+	// schedule application state reconciliation
+	n.RepeatTask(func() error {
+		if err := n.SyncApplicationState(); err != nil {
+			n.Log.Warn("runtime reconciliation incomplete; will retry", "err", err)
+		}
+		return nil
+	}, n.ProbeDelay)
 
 	return nil
 }
 
-func (n *Nylon) cleanupWireGuard(s *state.State) error {
-	// remove routes
-	for _, route := range n.prevInstalledRoutes {
-		err := RemoveRoute(s.Log, n.Tun, n.itfName, route, n.fwmark)
-		if err != nil {
-			s.Log.Error("failed to remove route", "err", err)
-		}
-	}
-	if !s.NoNetConfigure {
-		if s.LocalCfg.AdvertiseExitNode {
-			CleanupExitNode(s.Log, n.itfName, s.GetPrefixes())
-		}
-		CleanupInterface(s.Log, n.itfName, n.fwmark)
-	}
-
-	// run pre-down commands
-	for _, cmd := range s.PreDown {
-		err := ExecSplit(s.Log, cmd)
-		if err != nil {
-			s.Log.Error("failed to run pre-down command", "err", err)
-		}
-	}
-	err := CleanupWireGuardDevice(s, n)
-	if err != nil {
-		return err
-	}
-	// run post-down commands
-	for _, cmd := range s.PostDown {
-		err = ExecSplit(s.Log, cmd)
-		if err != nil {
-			s.Log.Error("failed to run post-down command", "err", err)
-		}
-	}
-	return nil
-}
-
-func UpdateWireGuard(s *state.State) error {
-	n := Get[*Nylon](s)
-	dev := n.Device
-
-	// configure endpoints
-	for _, peer := range slices.Sorted(slices.Values(s.GetPeers(s.Id))) {
-		if s.IsClient(peer) {
-			continue
-		}
-		pcfg := s.GetRouter(peer)
-		nhNeigh := s.GetNeighbour(peer)
-		eps := make([]conn.Endpoint, 0)
-
-		if nhNeigh != nil {
-			links := slices.Clone(nhNeigh.Eps)
-			slices.SortStableFunc(links, func(a, b state.Endpoint) int {
-				return cmp.Compare(a.Metric(), b.Metric())
-			})
-			for _, ep := range links {
-				ap, err := ep.AsNylonEndpoint().DynEP.Get()
-				if err != nil || !endpointIsLocallyRoutable(ap) {
-					continue
-				}
-				nep, err := ep.AsNylonEndpoint().GetWgEndpoint(n.Device)
-				if err != nil {
-					continue
-				}
-				eps = append(eps, nep)
+func (n *Nylon) cleanupTransport() error {
+	if n.systemConfigured {
+		for _, route := range n.AppliedSystem.Routes {
+			if err := RemoveRoute(n.Log, n.Tun, n.Interface, route, n.policyMark()); err != nil {
+				n.Log.Error("failed to remove route", "err", err)
 			}
 		}
+		for _, addr := range n.AppliedSystem.Aliases {
+			if err := RemoveAlias(n.Log, n.Interface, addr); err != nil {
+				n.Log.Error("failed to remove alias", "err", err)
+			}
+		}
+		if n.AppliedSystem.policy {
+			n.cleanupPolicy()
+		}
+		for _, cmd := range n.PreDown {
+			if err := ExecSplit(n.Log, cmd); err != nil {
+				n.Log.Error("failed to run pre-down command", "err", err)
+			}
+		}
+	}
+	var err error
+	if n.ipc != nil {
+		err = errors.Join(err, n.ipc.close())
+	}
+	if n.Tun != nil {
+		err = errors.Join(err, n.Tun.Close())
+	}
+	n.tunWorkers.Wait()
+	for _, transport := range n.Transports {
+		err = errors.Join(err, transport.Close())
+	}
+	if n.systemConfigured {
+		for _, cmd := range n.PostDown {
+			if e := ExecSplit(n.Log, cmd); e != nil {
+				n.Log.Error("failed to run post-down command", "err", e)
+			}
+		}
+	}
+	return err
+}
 
-		// add endpoint if it is not in the list
-		for _, ep := range pcfg.Endpoints {
-			ap, err := ep.Get()
+func (n *Nylon) transportPeer(id state.NodeId, transport polyamide.Transport) polyamide.Peer {
+	return n.peerHandles[id][transport]
+}
+func peerPublicKey(peer polyamide.Peer) (state.NyPublicKey, bool) {
+	var key state.NyPublicKey
+	if peer == nil {
+		return key, false
+	}
+	return state.NyPublicKey(peer.PublicKey()), true
+}
+
+func (n *Nylon) SyncSystemState() error {
+	if n.NoNetConfigure || n.NoTun {
+		return nil
+	}
+	return errors.Join(n.syncAliases(), n.syncSystemRoutes(), n.syncNAT())
+}
+
+func (n *Nylon) syncAliases() error {
+	desired := n.GetRouter(n.LocalCfg.Id).Addresses
+	applied := slices.Clone(n.AppliedSystem.Aliases)
+	var syncErr error
+	// we must first add the new alias before removing the old ones, else the system might flush our routes
+	for _, newEntry := range desired {
+		if !slices.Contains(applied, newEntry) {
+			n.Log.Debug("installing alias", "addr", newEntry.String())
+			err := ConfigureAlias(n.Log, n.Interface, newEntry)
 			if err != nil {
+				n.Log.Error("failed to configure alias", "err", err)
+				syncErr = errors.Join(syncErr, fmt.Errorf("install alias %s: %w", newEntry, err))
 				continue
 			}
-			if !endpointIsLocallyRoutable(ap) {
+			applied = append(applied, newEntry)
+		}
+	}
+	hadAliases := len(applied) != 0
+	for _, oldEntry := range slices.Clone(applied) {
+		if !slices.Contains(desired, oldEntry) {
+			n.Log.Debug("removing old alias", "addr", oldEntry.String())
+			err := RemoveAlias(n.Log, n.Interface, oldEntry)
+			if err != nil {
+				n.Log.Error("failed to remove alias", "err", err)
+				syncErr = errors.Join(syncErr, fmt.Errorf("remove alias %s: %w", oldEntry, err))
 				continue
 			}
-			if !slices.ContainsFunc(eps, func(endpoint conn.Endpoint) bool {
-				return endpoint.DstIPPort() == ap
-			}) {
-				endpoint, err := n.Device.Bind().ParseEndpoint(ap.String())
-				if err != nil {
-					return fmt.Errorf("peer %s: invalid endpoint %q: %w", peer, ap.String(), err)
-				}
-				eps = append(eps, endpoint)
-			}
+			applied = slices.DeleteFunc(applied, func(addr netip.Addr) bool {
+				return addr == oldEntry
+			})
 		}
-
-		wgPeer := dev.LookupPeer(device.NoisePublicKey(pcfg.PubKey))
-		wgPeer.SetEndpoints(eps)
 	}
-
-	// configure changed route table entries
-	if !s.NoNetConfigure {
-		router := Get[*NylonRouter](s)
-		newEntries := router.ComputeSysRouteTable()
-		oldEntries := n.prevInstalledRoutes
-		for _, oldEntry := range oldEntries {
-			if !slices.Contains(newEntries, oldEntry) {
-				// uninstall route
-				s.Log.Debug("removing old route", "prefix", oldEntry.String())
-				err := RemoveRoute(s.Log, n.Tun, n.itfName, oldEntry, n.fwmark)
-				if err != nil {
-					s.Log.Error("failed to remove route", "err", err)
-				}
-			}
-		}
-		for _, newEntry := range newEntries {
-			if !slices.Contains(oldEntries, newEntry) {
-				// install route
-				s.Log.Debug("installing new route", "prefix", newEntry.String())
-				err := ConfigureRoute(s.Log, n.Tun, n.itfName, newEntry, n.fwmark)
-				if err != nil {
-					s.Log.Error("failed to configure route", "err", err)
-				}
-			}
-		}
-		n.prevInstalledRoutes = newEntries
+	// special case for linux: if all aliases are removed, the kernel will also flush the routes
+	if hadAliases && len(applied) == 0 && runtime.GOOS == "linux" {
+		n.AppliedSystem.Routes = nil
 	}
-	return nil
+	n.AppliedSystem.Aliases = applied
+	return syncErr
 }
 
-func endpointIsLocallyRoutable(ap netip.AddrPort) bool {
-	if !ap.Addr().Is6() {
-		return true
+func (n *Nylon) syncSystemRoutes() error {
+	newEntries := n.ComputeSysRouteTable()
+	applied := slices.Clone(n.AppliedSystem.Routes)
+	var syncErr error
+	// Install new routes before removing old ones so a partial reconciliation
+	// preserves as much connectivity as possible.
+	for _, newEntry := range newEntries {
+		if !slices.Contains(applied, newEntry) {
+			// install route
+			n.Log.Debug("installing new route", "prefix", newEntry.String())
+			err := ConfigureRoute(n.Log, n.Tun, n.Interface, newEntry, n.policyMark())
+			if err != nil {
+				n.Log.Error("failed to configure route", "err", err)
+				syncErr = errors.Join(syncErr, fmt.Errorf("install route %s: %w", newEntry, err))
+				continue
+			}
+			applied = append(applied, newEntry)
+		}
 	}
-	conn, err := net.DialTimeout("udp6", ap.String(), 100*time.Millisecond)
-	if err != nil {
-		return false
+	for _, oldEntry := range slices.Clone(applied) {
+		if !slices.Contains(newEntries, oldEntry) {
+			// uninstall route
+			n.Log.Debug("removing old route", "prefix", oldEntry.String())
+			err := RemoveRoute(n.Log, n.Tun, n.Interface, oldEntry, n.policyMark())
+			if err != nil {
+				n.Log.Error("failed to remove route", "err", err)
+				syncErr = errors.Join(syncErr, fmt.Errorf("remove route %s: %w", oldEntry, err))
+				continue
+			}
+			applied = slices.DeleteFunc(applied, func(prefix netip.Prefix) bool {
+				return prefix == oldEntry
+			})
+		}
 	}
-	_ = conn.Close()
-	return true
+	n.AppliedSystem.Routes = applied
+	return syncErr
+}
+
+// defaultTransport carries configured endpoints when the runtime supplies no links.
+// The platform runtime uses WireGuard.
+func (n *Nylon) defaultTransport() polyamide.Transport {
+	if len(n.Transports) == 0 {
+		return nil
+	}
+	return n.Transports[0]
+}
+
+func (n *Nylon) transportPeers() []polyamide.PeerStats {
+	var peers []polyamide.PeerStats
+	for _, transport := range n.Transports {
+		peers = append(peers, transport.Peers()...)
+	}
+	return peers
 }

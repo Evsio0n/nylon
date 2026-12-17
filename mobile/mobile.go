@@ -6,16 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
+
 	"runtime"
-	"runtime/debug"
-	"strconv"
+
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/encodeous/nylon/core"
-	"github.com/encodeous/nylon/polyamide/tun"
+
 	"github.com/encodeous/nylon/state"
 	"github.com/goccy/go-yaml"
 )
@@ -31,7 +30,7 @@ import (
 type NylonMobile struct {
 	mu      sync.Mutex
 	running bool
-	state   *state.State
+	state   *core.Nylon
 }
 
 type trafficStats struct {
@@ -64,12 +63,10 @@ func parseLogLevel(value string) slog.Level {
 // Returns when initialisation completes or on init error.
 func (n *NylonMobile) Start(centralYAML, nodeYAML string, tunFd int32) error {
 	n.mu.Lock()
+	defer n.mu.Unlock()
 	if n.running {
-		n.mu.Unlock()
 		return errors.New("nylon is already running")
 	}
-	n.mu.Unlock()
-
 	var localCfg state.LocalCfg
 	if err := yaml.Unmarshal([]byte(nodeYAML), &localCfg); err != nil {
 		return fmt.Errorf("failed to parse node config: %w", err)
@@ -80,7 +77,7 @@ func (n *NylonMobile) Start(centralYAML, nodeYAML string, tunFd int32) error {
 		if localCfg.Dist == nil {
 			return errors.New("central config is empty and node config has no dist config")
 		}
-		cfg, err := core.FetchConfig(localCfg.Dist.Url, localCfg.Dist.Key)
+		cfg, err := core.FetchConfig(localCfg.Dist.Url, localCfg.Dist.Key, state.DefaultRouterTunables().MaxConfigSize)
 		if err != nil {
 			return fmt.Errorf("failed to fetch central config from distribution: %w", err)
 		}
@@ -93,7 +90,7 @@ func (n *NylonMobile) Start(centralYAML, nodeYAML string, tunFd int32) error {
 	if err := state.CentralConfigValidator(&centralCfg); err != nil {
 		return fmt.Errorf("invalid central config: %w", err)
 	}
-	if err := state.NodeConfigValidator(&localCfg); err != nil {
+	if err := state.NodeConfigValidator(&centralCfg, &localCfg); err != nil {
 		return fmt.Errorf("invalid node config: %w", err)
 	}
 
@@ -112,217 +109,113 @@ func (n *NylonMobile) Start(centralYAML, nodeYAML string, tunFd int32) error {
 	if tunFd > 0 {
 		// iOS owns NetworkExtension utun configuration. Passing mtu=0 avoids
 		// SIOCSIFMTU, which is rejected for provider-managed utun interfaces.
-		tdev, err := tun.CreateTUNFromFile(os.NewFile(uintptr(tunFd), ""), 0)
+		tdev, err := mobileTun(tunFd)
 		if err != nil {
-			return fmt.Errorf("failed to create TUN from fd %d: %w", tunFd, err)
+			return err
 		}
 		aux["tunDevice"] = tdev
 	}
-
-	initResult := make(chan error, 1)
-	var st *state.State
-
-	n.mu.Lock()
+	st, err := core.NewNylon(centralCfg, localCfg, parseLogLevel(localCfg.LogLevel), "", aux, state.NylonOptions{ControlPlaneEnabled: true}, nil)
+	if err != nil {
+		return err
+	}
+	n.state = st
 	n.running = true
-	n.mu.Unlock()
-
+	done := make(chan error, 1)
 	go func() {
 		defer func() {
-			if r := recover(); r != nil {
-				err := fmt.Errorf("nylon engine panic: %v\n%s", r, debug.Stack())
-
-				n.mu.Lock()
+			if v := recover(); v != nil {
+				done <- fmt.Errorf("nylon engine panic: %v", v)
+			}
+			_ = st.Cleanup()
+			n.mu.Lock()
+			if n.state == st {
 				n.running = false
 				n.state = nil
-				n.mu.Unlock()
-
-				select {
-				case initResult <- err:
-				default:
-				}
 			}
-		}()
-
-		_, err := core.Start(centralCfg, localCfg, parseLogLevel(localCfg.LogLevel), "", aux, &st)
-		// Start only returns when the engine stops or init fails.
-		n.mu.Lock()
-		n.running = false
-		n.state = nil
-		n.mu.Unlock()
-
-		if err != nil {
-			// Non-blocking send: if nobody is listening, drop it
-			select {
-			case initResult <- err:
-			default:
-			}
-		}
-	}()
-
-	// Wait for either init error, the main loop start signal, or timeout.
-	// core.Start blocks while the engine is running, so a fixed timeout here
-	// would unnecessarily slow down iOS VPN connection establishment.
-	timeout := time.After(10 * time.Second)
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case err := <-initResult:
-			return err
-		case <-ticker.C:
-			if st != nil && st.Env != nil && st.Started.Load() {
-				n.mu.Lock()
-				n.state = st
-				n.mu.Unlock()
-				return nil
-			}
-		case <-timeout:
-			n.mu.Lock()
-			n.state = st
 			n.mu.Unlock()
-			return nil
+		}()
+		done <- st.Start()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ready := make(chan struct{})
+	st.Dispatch(func() error { close(ready); return nil })
+	select {
+	case <-ready:
+		return nil
+	case err := <-done:
+		if err == nil {
+			return errors.New("nylon stopped before startup")
 		}
+		return err
+	case <-ctx.Done():
+		st.Stop()
+		return ctx.Err()
 	}
 }
 
-// Stop shuts down the nylon engine gracefully.
 func (n *NylonMobile) Stop() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-
-	if !n.running || n.state == nil || n.state.Env == nil {
-		return
+	if n.state != nil {
+		n.state.Stop()
 	}
-	n.state.Env.Cancel(context.Canceled)
-	n.running = false
 }
-
-// IsRunning returns whether the nylon engine is currently running.
 func (n *NylonMobile) IsRunning() bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.running
+	return n.running && n.state.Context.Err() == nil
 }
-
-// GetSystemRoutes returns computed system routes as a JSON array of CIDR strings.
-// Called from Swift to configure NEPacketTunnelNetworkSettings.
+func query[T any](n *NylonMobile, fallback T, read func(*core.Nylon) T) T {
+	n.mu.Lock()
+	st := n.state
+	n.mu.Unlock()
+	if st == nil || st.Context.Err() != nil {
+		return fallback
+	}
+	ctx, cancel := context.WithTimeout(st.Context, 5*time.Second)
+	defer cancel()
+	v, err := core.NewDispatchFuture(st, func() (T, error) { return read(st), nil }).Await(ctx)
+	if err != nil {
+		return fallback
+	}
+	return v
+}
+func encoded(v any) string { data, _ := json.Marshal(v); return string(data) }
 func (n *NylonMobile) GetSystemRoutes() string {
-	n.mu.Lock()
-	st := n.state
-	n.mu.Unlock()
-
-	if st == nil || st.Env == nil {
-		return "[]"
-	}
-
-	result := make(chan []string, 1)
-	st.Env.Dispatch(func(s *state.State) error {
-		router := core.Get[*core.NylonRouter](s)
-		if router == nil {
-			result <- []string{}
-			return nil
-		}
-		sysRoutes := router.ComputeSysRouteTable()
-		routes := make([]string, 0, len(sysRoutes))
-		for _, p := range sysRoutes {
-			routes = append(routes, p.String())
-		}
-		result <- routes
-		return nil
-	})
-
-	select {
-	case routes := <-result:
-		data, _ := json.Marshal(routes)
-		return string(data)
-	case <-time.After(5 * time.Second):
-		return "[]"
-	}
+	return encoded(query(n, []string{}, func(s *core.Nylon) []string { return prefixStrings(s.ComputeSysRouteTable()) }))
 }
-
-// GetSelfAddresses returns the node's own mesh addresses as a JSON string array.
 func (n *NylonMobile) GetSelfAddresses() string {
-	n.mu.Lock()
-	env := n.state.Env
-	n.mu.Unlock()
-
-	if env == nil {
-		return "[]"
-	}
-
-	node := env.TryGetNode(env.LocalCfg.Id)
-	if node == nil {
-		return "[]"
-	}
-
-	addrs := make([]string, 0)
-	for _, pfx := range node.Prefixes {
-		addr := pfx.GetPrefix().Addr()
-		if addr.IsValid() {
-			addrs = append(addrs, addr.String())
+	return encoded(query(n, []string{}, func(s *core.Nylon) []string {
+		out := []string{}
+		if self := s.TryGetNode(s.LocalCfg.Id); self != nil {
+			seen := map[string]bool{}
+			for _, p := range self.Prefixes {
+				a := p.GetPrefix().Addr()
+				if a.IsValid() && !seen[a.String()] {
+					seen[a.String()] = true
+					out = append(out, a.String())
+				}
+			}
+			for _, a := range self.Addresses {
+				if !seen[a.String()] {
+					out = append(out, a.String())
+				}
+			}
 		}
-	}
-	for _, addr := range node.Addresses {
-		addrs = append(addrs, addr.String())
-	}
-
-	data, _ := json.Marshal(addrs)
-	return string(data)
+		return out
+	}))
 }
-
-// GetTrafficStats returns aggregate WireGuard peer transfer counters.
 func (n *NylonMobile) GetTrafficStats() string {
-	n.mu.Lock()
-	st := n.state
-	n.mu.Unlock()
-
-	if st == nil || st.Env == nil {
-		data, _ := json.Marshal(trafficStats{})
-		return string(data)
-	}
-
-	result := make(chan trafficStats, 1)
-	st.Env.Dispatch(func(s *state.State) error {
-		nylon := core.Get[*core.Nylon](s)
-		if nylon == nil || nylon.Device == nil {
-			result <- trafficStats{}
-			return nil
-		}
-
-		uapi, err := nylon.Device.IpcGet()
-		if err != nil {
-			result <- trafficStats{}
-			return nil
-		}
-
-		var stats trafficStats
-		for _, line := range strings.Split(uapi, "\n") {
-			key, value, ok := strings.Cut(line, "=")
-			if !ok {
-				continue
-			}
-			bytes, err := strconv.ParseUint(value, 10, 64)
-			if err != nil {
-				continue
-			}
-			switch key {
-			case "tx_bytes":
-				stats.TxBytes += bytes
-			case "rx_bytes":
-				stats.RxBytes += bytes
+	return encoded(query(n, trafficStats{}, func(s *core.Nylon) trafficStats {
+		var v trafficStats
+		for _, t := range s.Transports {
+			for _, p := range t.Peers() {
+				v.TxBytes += p.TxBytes
+				v.RxBytes += p.RxBytes
 			}
 		}
-
-		result <- stats
-		return nil
-	})
-
-	select {
-	case stats := <-result:
-		data, _ := json.Marshal(stats)
-		return string(data)
-	case <-time.After(5 * time.Second):
-		data, _ := json.Marshal(trafficStats{})
-		return string(data)
-	}
+		return v
+	}))
 }

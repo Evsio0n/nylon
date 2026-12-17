@@ -3,10 +3,10 @@ package mobile
 import (
 	"context"
 	"encoding/json"
+	"go4.org/netipx"
 	"net"
 	"net/netip"
 	"net/url"
-	"reflect"
 	"sort"
 	"time"
 
@@ -23,46 +23,26 @@ type MobileTunnelRoutes struct {
 
 // GetTunnelRoutes returns NetworkExtension-ready IPv4 route policy for iOS.
 func (n *NylonMobile) GetTunnelRoutes() string {
-	n.mu.Lock()
-	st := n.state
-	n.mu.Unlock()
-
-	if st == nil || st.Env == nil {
-		return marshalTunnelRoutes(MobileTunnelRoutes{})
-	}
-
-	result := make(chan MobileTunnelRoutes, 1)
-	st.Env.Dispatch(func(s *state.State) error {
-		result <- BuildTunnelRoutes(s)
-		return nil
-	})
-
-	select {
-	case routes := <-result:
-		return marshalTunnelRoutes(routes)
-	case <-time.After(5 * time.Second):
-		return marshalTunnelRoutes(MobileTunnelRoutes{})
-	}
+	return marshalTunnelRoutes(query(n, MobileTunnelRoutes{}, BuildTunnelRoutes))
 }
-
 func marshalTunnelRoutes(routes MobileTunnelRoutes) string {
 	data, _ := json.Marshal(routes)
 	return string(data)
 }
 
-func BuildTunnelRoutes(s *state.State) MobileTunnelRoutes {
-	if s == nil || s.Env == nil {
+func BuildTunnelRoutes(s *core.Nylon) MobileTunnelRoutes {
+	if s == nil {
 		return MobileTunnelRoutes{}
 	}
 
 	included := make([]netip.Prefix, 0)
 	if s.ExitNode != "" {
 		included = append(included, netip.MustParsePrefix("0.0.0.0/0"))
-	} else if router := getRouter(s); router != nil {
-		included = append(included, router.ComputeSysRouteTable()...)
+	} else if s.RouterState != nil {
+		included = append(included, s.ComputeSysRouteTable()...)
 	}
 
-	excluded := buildIPv4Excludes(s.Env)
+	excluded := buildIPv4Excludes(&s.ConfigState)
 	return MobileTunnelRoutes{
 		IncludedRoutes: prefixStrings(filterIPv4Prefixes(included)),
 		ExcludedRoutes: prefixStrings(excluded),
@@ -71,23 +51,15 @@ func BuildTunnelRoutes(s *state.State) MobileTunnelRoutes {
 	}
 }
 
-func getRouter(s *state.State) *core.NylonRouter {
-	if s == nil || s.Modules == nil {
-		return nil
-	}
-	module, ok := s.Modules[reflect.TypeFor[*core.NylonRouter]().String()]
-	if !ok {
-		return nil
-	}
-	router, _ := module.(*core.NylonRouter)
-	return router
-}
-
-func buildIPv4Excludes(env *state.Env) []netip.Prefix {
+func buildIPv4Excludes(env *state.ConfigState) []netip.Prefix {
 	excluded := make([]netip.Prefix, 0)
 	defaultExcludes := append([]netip.Prefix{}, env.CentralCfg.ExcludeIPs...)
 	defaultExcludes = append(defaultExcludes, state.DefaultLocalIPv4Excludes()...)
-	defaultExcludes = state.SubtractPrefix(defaultExcludes, env.LocalCfg.UnexcludeIPs)
+	var set netipx.IPSetBuilder
+	set.AddSet(state.MakeSet(defaultExcludes))
+	set.RemoveSet(state.MakeSet(env.LocalCfg.UnexcludeIPs))
+	res, _ := set.IPSet()
+	defaultExcludes = res.Prefixes()
 	excluded = append(excluded, defaultExcludes...)
 	excluded = append(excluded, env.LocalCfg.ExcludeIPs...)
 	excluded = append(excluded,
@@ -111,15 +83,11 @@ func buildIPv4Excludes(env *state.Env) []netip.Prefix {
 		}
 	}
 
-	return filterIPv4Prefixes(state.CoalescePrefix(excluded))
+	return filterIPv4Prefixes(state.MakeSet(excluded).Prefixes())
 }
 
-func resolveEndpointIPv4(endpoint *state.DynamicEndpoint) []netip.Prefix {
-	if endpoint == nil {
-		return nil
-	}
-
-	host, _, err := endpoint.Parse()
+func resolveEndpointIPv4(endpoint string) []netip.Prefix {
+	host, _, err := net.SplitHostPort(endpoint)
 	if err != nil {
 		return nil
 	}

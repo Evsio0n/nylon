@@ -24,30 +24,30 @@ func TestNameValidator_Invalid(t *testing.T) {
 }
 
 func TestNodeConfigValidator_DnsResolver(t *testing.T) {
-	assert.NoError(t, NodeConfigValidator(&LocalCfg{
+	assert.NoError(t, NodeConfigValidator(nil, &LocalCfg{
 		Id:           "valid-node",
 		Port:         5,
 		Key:          [32]byte{1},
 		DnsResolvers: []string{"1.1.1.1:53"},
 	}))
-	assert.NoError(t, NodeConfigValidator(&LocalCfg{
+	assert.NoError(t, NodeConfigValidator(nil, &LocalCfg{
 		Id:   "valid-node",
 		Port: 5,
 		Key:  [32]byte{1},
 	}))
-	assert.Error(t, NodeConfigValidator(&LocalCfg{
+	assert.Error(t, NodeConfigValidator(nil, &LocalCfg{
 		Id:           "invalid-node",
 		Port:         5,
 		Key:          [32]byte{1},
 		DnsResolvers: []string{"google.com"},
 	}))
-	assert.Error(t, NodeConfigValidator(&LocalCfg{
+	assert.Error(t, NodeConfigValidator(nil, &LocalCfg{
 		Id:           "invalid-node",
 		Port:         5,
 		Key:          [32]byte{1},
 		DnsResolvers: []string{"google.com:53"},
 	}))
-	assert.Error(t, NodeConfigValidator(&LocalCfg{
+	assert.Error(t, NodeConfigValidator(nil, &LocalCfg{
 		Id:           "invalid-node",
 		Port:         5,
 		Key:          [32]byte{1},
@@ -55,78 +55,41 @@ func TestNodeConfigValidator_DnsResolver(t *testing.T) {
 	}))
 }
 
-func TestNodeConfigValidator_MTU(t *testing.T) {
-	base := LocalCfg{
-		Id:   "valid-node",
-		Port: 5,
-		Key:  [32]byte{1},
-	}
-	assert.NoError(t, NodeConfigValidator(&base))
-
-	base.MTU = MinMTU
-	assert.NoError(t, NodeConfigValidator(&base))
-
-	base.MTU = MaxMTU
-	assert.NoError(t, NodeConfigValidator(&base))
-
-	base.MTU = MinMTU - 1
-	assert.ErrorContains(t, NodeConfigValidator(&base), "mtu must be between")
-
-	base.MTU = MaxMTU + 1
-	assert.ErrorContains(t, NodeConfigValidator(&base), "mtu must be between")
+func TestCentralConfigValidator_RejectsEmptyDistributionKey(t *testing.T) {
+	err := CentralConfigValidator(&CentralCfg{
+		Dist: &DistributionCfg{Repos: []string{"https://example.com/bundle"}},
+	})
+	assert.ErrorContains(t, err, "dist.key must not be empty")
 }
 
-func TestNodeConfigValidator_FragmentMTU(t *testing.T) {
+func TestNodeConfigValidator_TunlessMode(t *testing.T) {
 	base := LocalCfg{
-		Id:   "valid-node",
-		Port: 5,
-		Key:  [32]byte{1},
+		Id:    "relay",
+		Port:  57175,
+		Key:   [32]byte{1},
+		NoTun: true,
 	}
-	assert.NoError(t, NodeConfigValidator(&base))
+	assert.NoError(t, NodeConfigValidator(nil, &base))
 
-	base.FragmentMTU = MinMTU
-	assert.NoError(t, NodeConfigValidator(&base))
+	base.UseSystemRouting = true
+	assert.ErrorContains(t, NodeConfigValidator(nil, &base), "no_tun cannot be used with use_system_routing")
 
-	base.FragmentMTU = MaxMTU
-	assert.NoError(t, NodeConfigValidator(&base))
-
-	base.FragmentMTU = MinMTU - 1
-	assert.ErrorContains(t, NodeConfigValidator(&base), "fragment_mtu must be between")
-
-	base.FragmentMTU = MaxMTU + 1
-	assert.ErrorContains(t, NodeConfigValidator(&base), "fragment_mtu must be between")
-}
-
-func TestNodeConfigValidator_ExitNodeChainRejected(t *testing.T) {
-	base := LocalCfg{
-		Id:   "valid-node",
-		Port: 5,
-		Key:  [32]byte{1},
+	base.UseSystemRouting = false
+	central := CentralCfg{
+		Routers: []RouterCfg{{
+			NodeCfg: NodeCfg{Id: base.Id},
+		}},
 	}
+	assert.NoError(t, NodeConfigValidator(&central, &base))
 
-	cfg := base
-	cfg.AdvertiseExitNode = true
-	cfg.ExitNode = "other-node"
-	assert.Error(t, NodeConfigValidator(&cfg))
+	central.Routers[0].Addresses = []netip.Addr{netip.MustParseAddr("10.0.0.1")}
+	assert.ErrorContains(t, NodeConfigValidator(&central, &base), "cannot advertise addresses or prefixes")
 
-	cfg = base
-	cfg.ExitNode = cfg.Id
-	assert.Error(t, NodeConfigValidator(&cfg))
-}
-
-func TestCentralConfigValidatorRejectsDuplicateAddresses(t *testing.T) {
-	cfg := CentralCfg{
-		Routers: []RouterCfg{
-			{NodeCfg: NodeCfg{Id: "router-a", Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.1")}}},
-			{NodeCfg: NodeCfg{Id: "router-b", Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.1")}}},
-		},
-		Graph: []string{"router-a, router-b"},
-	}
-
-	err := CentralConfigValidator(&cfg)
-	if err == nil {
-		t.Fatalf("expected duplicate address error")
-	}
+	central.Routers[0].Addresses = nil
+	central.Routers[0].Prefixes = []PrefixHealthWrapper{{
+		PrefixHealth: &StaticPrefixHealth{Prefix: netip.MustParsePrefix("192.0.2.0/24")},
+	}}
+	assert.ErrorContains(t, NodeConfigValidator(&central, &base), "cannot advertise addresses or prefixes")
 }
 
 func TestCentralConfigValidator_OverlappingPrefix(t *testing.T) {
@@ -158,6 +121,54 @@ func TestCentralConfigValidator_OverlappingPrefix(t *testing.T) {
 					},
 				},
 			},
+		},
+	}
+	assert.NoError(t, CentralConfigValidator(cfg))
+}
+
+func TestCentralConfigValidator_Endpoint(t *testing.T) {
+	cfg := &CentralCfg{
+		Routers: []RouterCfg{{
+			NodeCfg: NodeCfg{Id: "node1"},
+			Endpoints: []string{
+				"example.com",
+				"example.com:57175",
+				"192.0.2.1",
+				"[2001:db8::1]:57175",
+			},
+		}},
+	}
+	assert.NoError(t, CentralConfigValidator(cfg))
+
+	cfg.Routers[0].Endpoints = []string{"http://example.com"}
+	assert.ErrorContains(t, CentralConfigValidator(cfg), "invalid endpoint")
+}
+
+func TestCentralConfigValidator_PassiveClientNonStaticPrefix(t *testing.T) {
+	cfg := &CentralCfg{
+		Clients: []ClientCfg{
+			{
+				NodeCfg: NodeCfg{
+					Id: "client1",
+					Prefixes: []PrefixHealthWrapper{
+						{
+							PrefixHealth: &PingPrefixHealth{
+								Prefix: netip.MustParsePrefix("10.0.0.0/24"),
+								Addr:   netip.MustParseAddr("10.0.0.1"),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	assert.Error(t, CentralConfigValidator(cfg))
+	assert.Contains(t, CentralConfigValidator(cfg).Error(), "passive clients may not advertise non-static prefixes")
+
+	cfg.Clients[0].Prefixes[0] = PrefixHealthWrapper{
+		PrefixHealth: &StaticPrefixHealth{
+			Prefix: netip.MustParsePrefix("10.0.0.0/24"),
+			Metric: 0,
 		},
 	}
 	assert.NoError(t, CentralConfigValidator(cfg))
@@ -234,14 +245,20 @@ func TestCentralConfigValidator_AnycastPrefix(t *testing.T) {
 	assert.NoError(t, CentralConfigValidator(cfg))
 }
 
-func TestMTU1500RequiresFragmentation(t *testing.T) {
-	c := LocalCfg{Id: "node", Port: 57175, Key: [32]byte{1}, MTU: 1500}
-	assert.Error(t, NodeConfigValidator(&c))
-	c.FragmentMTU = 1200
-	assert.NoError(t, NodeConfigValidator(&c))
-	c.MTU = 1501
-	assert.Error(t, NodeConfigValidator(&c))
-	c.MTU = 1500
-	c.FragmentMTU = 1500
-	assert.Error(t, NodeConfigValidator(&c))
+func TestCentralConfigValidator_DuplicatePrefixMessage(t *testing.T) {
+	prefix := PrefixHealthWrapper{&StaticPrefixHealth{Prefix: netip.MustParsePrefix("10.5.0.0/24")}}
+	cfg := CentralCfg{Routers: []RouterCfg{{NodeCfg: NodeCfg{Id: "r1", Prefixes: []PrefixHealthWrapper{prefix, prefix}}}}}
+	assert.EqualError(t, CentralConfigValidator(&cfg), "router r1 has duplicate prefix 10.5.0.0/24")
+
+	addr := []netip.Addr{netip.MustParseAddr("10.0.0.5")}
+	cfg = CentralCfg{
+		Routers: []RouterCfg{{NodeCfg: NodeCfg{Id: "r1"}}},
+		Clients: []ClientCfg{
+			{NodeCfg: NodeCfg{Id: "phone", Addresses: addr}},
+			{NodeCfg: NodeCfg{Id: "laptop", Addresses: addr}},
+		},
+		Graph: []string{"r1, phone, laptop"},
+	}
+	ExpandCentralConfig(&cfg)
+	assert.ErrorContains(t, CentralConfigValidator(&cfg), "router r1 has duplicate prefix 10.0.0.5/32 (provided by client")
 }

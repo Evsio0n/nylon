@@ -1,0 +1,68 @@
+package core
+
+import (
+	"context"
+	"fmt"
+
+	"time"
+)
+
+func NewDispatchFuture[T any](n *Nylon, fun func() (T, error)) Future[T] {
+	future, complete := NewFuture[T]()
+	dispatch := func() error {
+		value, err := fun()
+		complete(value, err)
+		return nil
+	}
+	select {
+	case n.DispatchChannel <- dispatch:
+	case <-n.Context.Done():
+		var zero T
+		complete(zero, context.Cause(n.Context))
+	default:
+		var zero T
+		complete(zero, fmt.Errorf("dispatch channel is full"))
+	}
+	return future
+}
+
+// Dispatch Dispatches the function to run on the main thread without waiting for it to complete
+func (n *Nylon) Dispatch(fun func() error) {
+	defer func() {
+		if r := recover(); r != nil {
+			n.Cancel(fmt.Errorf("dispatch panic: %v", r))
+		}
+	}()
+	if n.DispatchChannel == nil {
+		return
+	}
+	select {
+	case n.DispatchChannel <- fun:
+	case <-n.Context.Done():
+	}
+}
+
+func (n *Nylon) ScheduleTask(fun func() error, delay time.Duration) {
+	time.AfterFunc(delay, func() {
+		n.Dispatch(fun)
+	})
+}
+
+func (n *Nylon) repeatedTask(fun func() error, delay time.Duration) {
+	// run immediately
+	n.Dispatch(fun)
+	ticker := time.NewTicker(delay)
+	defer ticker.Stop()
+	for n.Context.Err() == nil {
+		select {
+		case <-n.Context.Done():
+			return
+		case <-ticker.C:
+			n.Dispatch(fun)
+		}
+	}
+}
+
+func (n *Nylon) RepeatTask(fun func() error, delay time.Duration) {
+	go n.repeatedTask(fun, delay)
+}

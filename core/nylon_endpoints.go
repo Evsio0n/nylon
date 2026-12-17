@@ -1,23 +1,93 @@
 package core
 
 import (
+	"cmp"
+	"fmt"
 	"math/rand/v2"
+	"net"
+	"net/netip"
 	"slices"
 	"time"
 
-	"github.com/encodeous/nylon/polyamide/conn"
-	"github.com/encodeous/nylon/polyamide/device"
+	"github.com/encodeous/nylon/polyamide"
 	"github.com/encodeous/nylon/protocol"
 	"github.com/encodeous/nylon/state"
 	"github.com/jellydator/ttlcache/v3"
 )
 
 type EpPing struct {
-	TimeSent time.Time
+	TimeSent  time.Time
+	Peer      state.NodeId
+	Transport polyamide.Transport
+	Complete  func(protocol.EndpointProbeStatus, time.Duration)
+}
+
+func (n *Nylon) sendEndpointProbes(peer state.NodeId, timeout time.Duration) ([]Future[*protocol.EndpointProbeResult], error) {
+	neigh := n.RouterState.GetNeighbour(peer)
+	if neigh == nil {
+		return nil, fmt.Errorf("peer %q is not a neighbour", peer)
+	}
+	eps := slices.Clone(neigh.Eps)
+	slices.SortFunc(eps, func(a, b state.Endpoint) int {
+		return cmp.Compare(a.AsNylonEndpoint().Address, b.AsNylonEndpoint().Address)
+	})
+	probes := make([]Future[*protocol.EndpointProbeResult], 0, len(eps))
+	for _, ep := range eps {
+		result, _ := n.sendEndpointProbe(neigh.Id, ep.AsNylonEndpoint(), timeout)
+		probes = append(probes, result)
+	}
+	return probes, nil
 }
 
 func (n *Nylon) Probe(node state.NodeId, ep *state.NylonEndpoint) error {
+	_, err := n.sendEndpointProbe(node, ep, 0)
+	return err
+}
+
+func (n *Nylon) sendEndpointProbe(node state.NodeId, ep *state.NylonEndpoint, timeout time.Duration) (Future[*protocol.EndpointProbeResult], error) {
+	address := ep.Address
+	resolved := ""
+	resultFuture, completeResult := NewFuture[*protocol.EndpointProbeResult]()
+	completeEndpoint := func(status protocol.EndpointProbeStatus, latency time.Duration, err error) {
+		result := &protocol.EndpointProbeResult{
+			Address:   address,
+			Status:    status,
+			LatencyNs: int64(latency),
+		}
+		if resolved != "" {
+			result.Resolved = new(resolved)
+		}
+		completeResult(result, err)
+	}
+	fail := func(status protocol.EndpointProbeStatus, err error) (Future[*protocol.EndpointProbeResult], error) {
+		completeEndpoint(status, 0, err)
+		return resultFuture, err
+	}
+
+	index := slices.IndexFunc(n.neighbourLinks[node], func(link neighbourLink) bool { return link.health == ep })
+	if index == -1 {
+		return fail(protocol.EndpointProbeStatus_ENDPOINT_PROBE_SEND_ERROR, fmt.Errorf("endpoint for neighbour %q is not configured", node))
+	}
+	// Refresh the native endpoint when DNS changes the destination.
+	link := n.neighbourLinks[node][index].Link
+	current, err := n.EndpointResolver.Get(ep.Address)
+	if err != nil {
+		return fail(protocol.EndpointProbeStatus_ENDPOINT_PROBE_RESOLVE_ERROR, err)
+	}
+	if !endpointIsLocallyRoutable(current) {
+		return fail(protocol.EndpointProbeStatus_ENDPOINT_PROBE_SEND_ERROR, fmt.Errorf("no local IPv6 route to %s", current))
+	}
+	if link.Endpoint == nil || link.Endpoint.Address() != current.String() {
+		endpoint, err := link.Peer.Transport().PrepareEndpoint(n.Context, current.String())
+		if err != nil {
+			return fail(protocol.EndpointProbeStatus_ENDPOINT_PROBE_RESOLVE_ERROR, err)
+		}
+		link.Endpoint = endpoint
+		n.neighbourLinks[node][index].Endpoint = endpoint
+	}
+	resolved = link.Endpoint.Address()
 	token := rand.Uint64()
+	sentAt := time.Now()
 	ping := &protocol.Ny{
 		Type: &protocol.Ny_ProbeOp{
 			ProbeOp: &protocol.Ny_Probe{
@@ -26,178 +96,190 @@ func (n *Nylon) Probe(node state.NodeId, ep *state.NylonEndpoint) error {
 			},
 		},
 	}
-	peer := n.Device.LookupPeer(device.NoisePublicKey(n.env.GetNode(node).PubKey))
-	nep, err := ep.GetWgEndpoint(n.Device)
-	if err != nil {
-		return err
-	}
-	err = n.SendNylon(ping, nep, peer)
-	if err != nil {
-		return err
+	var timeoutTimer *time.Timer
+	if timeout > 0 {
+		timeoutTimer = time.AfterFunc(timeout, func() {
+			n.PingBuf.Delete(token)
+			completeEndpoint(protocol.EndpointProbeStatus_ENDPOINT_PROBE_TIMEOUT, 0, nil)
+		})
 	}
 
 	n.PingBuf.Set(token, EpPing{
-		TimeSent: time.Now(),
+		TimeSent:  sentAt,
+		Peer:      node,
+		Transport: link.Peer.Transport(),
+		Complete: func(status protocol.EndpointProbeStatus, latency time.Duration) {
+			if timeoutTimer != nil {
+				timeoutTimer.Stop()
+			}
+			completeEndpoint(status, latency, nil)
+		},
 	}, ttlcache.DefaultTTL)
-	return nil
+
+	go func() {
+		err := n.SendNylon(ping, link.Endpoint, link.Peer)
+		if err != nil {
+			if timeoutTimer != nil {
+				timeoutTimer.Stop()
+			}
+			n.PingBuf.Delete(token)
+			completeEndpoint(protocol.EndpointProbeStatus_ENDPOINT_PROBE_SEND_ERROR, 0, err)
+		}
+	}()
+
+	return resultFuture, nil
 }
 
-func handleProbe(n *Nylon, pkt *protocol.Ny_Probe, endpoint conn.Endpoint, peer *device.Peer, node state.NodeId) {
-	e := n.env
+func handleProbe(n *Nylon, pkt *protocol.Ny_Probe, endpoint polyamide.Endpoint, peer polyamide.Peer, node state.NodeId) {
 	if pkt.ResponseToken == nil {
 		// ping
 		// build pong response
-		res := pkt
-		token := rand.Uint64()
-		res.ResponseToken = &token
+		responseToken := pkt.Token
+		res := &protocol.Ny_Probe{
+			Token:         pkt.Token,
+			ResponseToken: &responseToken,
+		}
 
 		// send pong
-		err := n.SendNylon(&protocol.Ny{Type: &protocol.Ny_ProbeOp{ProbeOp: pkt}}, endpoint, peer)
+		err := n.SendNylon(&protocol.Ny{Type: &protocol.Ny_ProbeOp{ProbeOp: res}}, endpoint, peer)
 		if err != nil {
-			n.env.Log.Error("Failed to send nylon packet to node", "node", node, "error", err)
+			n.Log.Error("Failed to send nylon packet to node", "node", node, "error", err)
 			return
 		}
 
-		e.Dispatch(func(s *state.State) error {
-			handleProbePing(s, node, endpoint)
+		n.Dispatch(func() error {
+			handleProbePing(n, node, endpoint, peer)
 			return nil
 		})
 	} else {
 		// pong
-		e.Dispatch(func(s *state.State) error {
-			handleProbePong(s, node, pkt.Token, endpoint)
+		n.Dispatch(func() error {
+			handleProbePong(n, node, pkt.Token, endpoint, peer)
 			return nil
 		})
 	}
 }
 
-func handleProbePing(s *state.State, node state.NodeId, ep conn.Endpoint) {
-	if node == s.Id {
+func (n *Nylon) receivedLink(node state.NodeId, endpoint polyamide.Endpoint, peer polyamide.Peer) *state.NylonEndpoint {
+	if endpoint == nil || peer == nil || n.transportPeer(node, peer.Transport()) != peer {
+		return nil
+	}
+	for i, link := range n.neighbourLinks[node] {
+		if link.health != nil && link.Peer == peer && n.linkAddress(link) == endpoint.Address() {
+			n.neighbourLinks[node][i].Endpoint = endpoint
+			return link.health
+		}
+	}
+	neigh := n.RouterState.GetNeighbour(node)
+	if neigh == nil {
+		return nil
+	}
+	health := state.NewEndpoint(endpoint.Address(), true, &n.RouterTunables)
+	neigh.Eps = append(neigh.Eps, health)
+	if n.neighbourLinks == nil {
+		n.neighbourLinks = make(map[state.NodeId][]neighbourLink)
+	}
+	n.neighbourLinks[node] = append(n.neighbourLinks[node], neighbourLink{Link: Link{Peer: peer, Endpoint: endpoint}, health: health})
+	return health
+}
+
+func handleProbePing(n *Nylon, node state.NodeId, endpoint polyamide.Endpoint, peer polyamide.Peer) {
+	n.renewLink(node, endpoint, peer)
+}
+
+// endpointLearned handles a packet from peer at an endpoint its transport was not
+// configured with, such as after the peer roams.
+func (n *Nylon) endpointLearned(node state.NodeId, endpoint polyamide.Endpoint, peer polyamide.Peer) {
+	if n.transportPeer(node, peer.Transport()) != peer {
+		return // the handle was retired
+	}
+	if n.IsClient(node) {
+		n.passiveClientRoamed(peer)
 		return
 	}
-	r := Get[*NylonRouter](s)
-	// check if link exists
-	for _, neigh := range s.Neighbours {
-		for _, dep := range neigh.Eps {
-			dep := dep.AsNylonEndpoint()
-			ap, err := dep.DynEP.Get()
-			if err == nil && ap == ep.DstIPPort() && neigh.Id == node {
-				// we have a link
-
-				// refresh wireguard ep
-				dep.WgEndpoint = ep
-
-				if !dep.IsActive() {
-					r.UpdateNeighbour(node)
-				}
-				dep.Renew()
-
-				if state.DBG_log_probe {
-					s.Log.Debug("probe from", "addr", ap.String())
-				}
-				return
-			}
-		}
-	}
-	// create a new link if we dont have a link
-	for _, neigh := range s.Neighbours {
-		if neigh.Id == node {
-			newEp := state.NewEndpoint(state.NewDynamicEndpoint(ep.DstIPPort().String()), true, ep)
-			newEp.Renew()
-			neigh.Eps = append(neigh.Eps, newEp)
-			// push route update to improve convergence time
-			r.UpdateNeighbour(node)
-			return
-		}
-	}
+	n.renewLink(node, endpoint, peer)
 }
 
-func handleProbePong(s *state.State, node state.NodeId, token uint64, ep conn.Endpoint) {
-	n := Get[*Nylon](s)
-	r := Get[*NylonRouter](s)
-	// check if link exists
-	for _, neigh := range s.Neighbours {
-		for _, dpLink := range neigh.Eps {
-			dpLink := dpLink.AsNylonEndpoint()
-			ap, err := dpLink.DynEP.Get()
-			if err == nil && ap == ep.DstIPPort() && neigh.Id == node {
-				linkHealth, ok := n.PingBuf.GetAndDelete(token)
-				if ok {
-					health := linkHealth.Value()
-					latency := time.Now().Sub(health.TimeSent)
-					// we have a link
-					if state.DBG_log_probe {
-						s.Log.Debug("probe back", "peer", node, "ping", latency)
-					}
-					dpLink.Renew()
-					dpLink.UpdatePing(latency)
-
-					// update wireguard endpoint
-					dpLink.WgEndpoint = ep
-
-					ComputeRoutes(s.RouterState, r)
-				}
-				return
-			}
-		}
+// renewLink records traffic from a neighbour at endpoint, learning it as a link if needed.
+func (n *Nylon) renewLink(node state.NodeId, endpoint polyamide.Endpoint, peer polyamide.Peer) {
+	if node == n.LocalCfg.Id {
+		return
 	}
-	s.Log.Warn("probe came back and couldn't find link", "from", ep.DstToString(), "node", node)
-	return
+	health := n.receivedLink(node, endpoint, peer)
+	if health == nil {
+		return
+	}
+	wasInactive := !health.IsActive()
+	health.Renew()
+	if wasInactive {
+		ComputeRoutes(n.RouterState, n)
+		n.UpdateNeighbour(node)
+	}
+	n.publishLinks()
 }
 
-func (n *Nylon) probeLinks(s *state.State, active bool) error {
+func handleProbePong(n *Nylon, node state.NodeId, token uint64, ep polyamide.Endpoint, peer polyamide.Peer) {
+	linkHealth, ok := n.PingBuf.GetAndDelete(token)
+	if !ok {
+		return
+	}
+	health := linkHealth.Value()
+	if health.Peer != node || health.Transport != peer.Transport() {
+		n.Log.Warn("probe came back from wrong peer", "expected", health.Peer, "actual", node)
+		return
+	}
+	latency := time.Since(health.TimeSent)
+	health.Complete(protocol.EndpointProbeStatus_ENDPOINT_PROBE_REPLIED, latency)
+	link := n.receivedLink(node, ep, peer)
+	if link == nil {
+		return
+	}
+	link.Renew()
+	link.UpdatePing(latency)
+	ComputeRoutes(n.RouterState, n)
+	n.publishLinks()
+}
+
+func (n *Nylon) probeLinks(active bool) error {
+	defer n.publishLinks()
 	// probe links
-	for _, neigh := range s.Neighbours {
+	for _, neigh := range n.RouterState.Neighbours {
 		for _, ep := range neigh.Eps {
 			if ep.IsActive() == active {
-				go func() {
-					err := n.Probe(neigh.Id, ep.AsNylonEndpoint())
-					if err != nil {
-						s.Log.Debug("probe failed", "err", err.Error())
-					}
-				}()
+				err := n.Probe(neigh.Id, ep.AsNylonEndpoint())
+				if err != nil {
+					n.Log.Debug("probe failed", "err", err.Error())
+				}
 			}
 		}
 	}
 	return nil
 }
 
-func (n *Nylon) probeNew(s *state.State) error {
-	// probe for new dp links
-	for _, peer := range s.GetPeers(s.Id) {
-		if !s.IsRouter(peer) {
-			continue
-		}
-		neigh := s.GetNeighbour(peer)
-		if neigh == nil {
-			continue
-		}
-		cfg := s.GetRouter(peer)
-		// assumption: we don't need to connect to the same endpoint again within the scope of the same node
-		for _, ep := range cfg.Endpoints {
-			ap, err := ep.Get()
-			if err != nil {
+func (n *Nylon) probeNew() error {
+	// probe configured links for new dp links
+	for id, links := range n.neighbourLinks {
+		for _, link := range links {
+			if link.health == nil || link.health.IsRemote() {
 				continue
 			}
-			idx := slices.IndexFunc(neigh.Eps, func(link state.Endpoint) bool {
-				lap, err := link.AsNylonEndpoint().DynEP.Get()
-				if err != nil {
-					return false
-				}
-				return !link.IsRemote() && lap == ap
-			})
-			if idx == -1 {
-				// add the link to the neighbour
-				dpl := state.NewEndpoint(ep, false, nil)
-				neigh.Eps = append(neigh.Eps, dpl)
-				go func() {
-					err := n.Probe(peer, dpl)
-					if err != nil {
-						//s.Log.Debug("discovery probe failed", "err", err.Error())
-					}
-				}()
+			if _, err := n.EndpointResolver.Get(link.health.Address); err != nil {
+				continue
 			}
+			_ = n.Probe(id, link.health)
 		}
 	}
 	return nil
+}
+
+func endpointIsLocallyRoutable(ap netip.AddrPort) bool {
+	if !ap.Addr().Is6() {
+		return true
+	}
+	conn, err := net.DialTimeout("udp6", ap.String(), 100*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }

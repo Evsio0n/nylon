@@ -1,7 +1,7 @@
 package core
 
 import (
-	"reflect"
+
 
 	"github.com/encodeous/nylon/state"
 )
@@ -29,12 +29,9 @@ func SeqnoGe(a, b uint16) bool {
 	return !SeqnoLt(a, b)
 }
 
-func Get[T state.NyModule](s *state.State) T {
-	t := reflect.TypeFor[T]()
-	return s.Modules[t.String()].(T)
-}
 
-func abs(a int) int {
+// int64 so uint32 metrics dont wrap on 32-bit builds
+func abs(a int64) int64 {
 	if a < 0 {
 		return -a
 	}

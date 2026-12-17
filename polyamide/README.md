@@ -1,77 +1,51 @@
-# Polyamide, a fork of [WireGuard](https://www.wireguard.com/)
+# Polyamide
 
-This is an implementation of WireGuard in Go with custom modifications for Nylon.
+Packet transports between Nylon peers.
 
-## Usage
+- The core owns TUN I/O and routing.
+- Transports own sockets, encryption, and peer state.
+- The WireGuard transport is in
+  [polyamide-wireguard-go](https://github.com/encodeous/polyamide-wireguard-go).
 
-Most Linux kernel WireGuard users are used to adding an interface with `ip link add wg0 type wireguard`. With wireguard-go, instead simply run:
+## Terminology
 
-```
-$ wireguard-go wg0
-```
+Packets move between three places:
 
-This will create an interface and fork into the background. To remove the interface, use the usual `ip link del wg0`, or if your system does not support removing interfaces directly, you may instead remove the control socket via `rm -f /var/run/wireguard/wg0.sock`, which will result in wireguard-go shutting down.
+| | | |
+|---|---|---|
+| **L** | link | A transport path to a neighbour peer (`Link`: peer + endpoint). |
+| **M** | mesh | This node's Nylon routing: route tables, TTL, next-hop choice. |
+| **T** | TUN | This node's TUN interface, where the OS reads and writes packets. |
 
-To run wireguard-go without forking to the background, pass `-f` or `--foreground`:
+Each hop crosses one boundary:
 
-```
-$ wireguard-go -f wg0
-```
+| Hop | What happens | API |
+|---|---|---|
+| **L2M** | A transport hands a decrypted packet from a peer to the mesh. | `Hooks.NewL2MHandler`, `L2MHandler.Handle` |
+| **M2L** | The mesh hands a packet to a transport to encrypt and send. | `M2LBatch` → `M2LSubmitter.Submit` |
+| **T2M** | A packet the OS wrote to the TUN enters the mesh. | `T2MReader.Read` |
+| **M2T** | The mesh writes a packet for this node to the TUN. | `M2TBatch.Write` |
 
-When an interface is running, you may use [`wg(8)`](https://git.zx2c4.com/wireguard-tools/about/src/man/wg.8) to configure it, as well as the usual `ip(8)` and `ifconfig(8)` commands.
+A node does one of these paths with each packet:
 
-To run with more logging you may set the environment variable `LOG_LEVEL=debug`.
+| Path | Hops | |
+|---|---|---|
+| **T2L** | T2M, M2L | originate: user sends packet from this node |
+| **L2T** | L2M, M2T | terminate: this node receives (also TTL-expired and exit traffic) |
+| **L2L** | L2M, M2L | transit: this node relays |
+| **T2T** | T2M, M2T | an exit route back to this node |
 
-## Platforms
+Control messages (routing updates, probes) travel separately through `Hooks.Control`
+and `Transport.SendControl`.
 
-### Linux
+L2M, M2L, T2M and M2T specify the direction data travels.
 
-This will run on Linux; however you should instead use the kernel module, which is faster and better integrated into the OS. See the [installation page](https://www.wireguard.com/install/) for instructions.
+Runtime:
 
-### macOS
+- `core.Runtime` supplies transports and a TUN device.
+- `Runtime.LinksForNeighbour` supplies links across registered transport instances.
+- Routes select a neighbour. Link selection chooses the peer and native endpoint.
+- YAML configuration uses WireGuard.
 
-This runs on macOS using the utun driver. It does not yet support sticky sockets, and won't support fwmarks because of Darwin limitations. Since the utun driver cannot have arbitrary interface names, you must either use `utun[0-9]+` for an explicit interface name or `utun` to have the kernel select one for you. If you choose `utun` as the interface name, and the environment variable `WG_TUN_NAME_FILE` is defined, then the actual name of the interface chosen by the kernel is written to the file specified by that variable.
-
-### Windows
-
-This runs on Windows, but you should instead use it from the more [fully featured Windows app](https://git.zx2c4.com/wireguard-windows/about/), which uses this as a module.
-
-### FreeBSD
-
-This will run on FreeBSD. It does not yet support sticky sockets. Fwmark is mapped to `SO_USER_COOKIE`.
-
-### OpenBSD
-
-This will run on OpenBSD. It does not yet support sticky sockets. Fwmark is mapped to `SO_RTABLE`. Since the tun driver cannot have arbitrary interface names, you must either use `tun[0-9]+` for an explicit interface name or `tun` to have the program select one for you. If you choose `tun` as the interface name, and the environment variable `WG_TUN_NAME_FILE` is defined, then the actual name of the interface chosen by the kernel is written to the file specified by that variable.
-
-## Building
-
-This requires an installation of the latest version of [Go](https://go.dev/).
-
-```
-$ git clone https://git.zx2c4.com/wireguard-go
-$ cd wireguard-go
-$ make
-```
-
-## License
-
-    Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
-    
-    Permission is hereby granted, free of charge, to any person obtaining a copy of
-    this software and associated documentation files (the "Software"), to deal in
-    the Software without restriction, including without limitation the rights to
-    use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
-    of the Software, and to permit persons to whom the Software is furnished to do
-    so, subject to the following conditions:
-    
-    The above copyright notice and this permission notice shall be included in all
-    copies or substantial portions of the Software.
-    
-    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-    SOFTWARE.
+See [api.go](api.go) for the interfaces, [packet.go](packet.go) for packet helpers, and
+[m2l_batch.go](m2l_batch.go) and [tun.go](tun.go) for per-goroutine buffers.

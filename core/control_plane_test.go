@@ -16,8 +16,8 @@ import (
 func TestMeshListenerReturnsWhenStateIsCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(context.Canceled)
-	s := &state.State{Env: &state.Env{
-		Context:  ctx,
+	s := &Nylon{ConfigState: state.ConfigState{
+
 		LocalCfg: state.LocalCfg{Id: "node-a"},
 		CentralCfg: state.CentralCfg{Routers: []state.RouterCfg{{
 			NodeCfg: state.NodeCfg{
@@ -27,8 +27,8 @@ func TestMeshListenerReturnsWhenStateIsCanceled(t *testing.T) {
 				}}},
 			},
 		}}},
-		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}}
+	}, Context: ctx, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
 	done := make(chan struct{})
 	cp := &ControlPlane{}
 

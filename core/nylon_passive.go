@@ -1,55 +1,90 @@
 package core
 
 import (
+	"maps"
+	"slices"
 	"time"
 
+	"github.com/encodeous/nylon/polyamide"
 	"github.com/encodeous/nylon/state"
 )
 
-func (n *Nylon) initPassiveClient(s *state.State) error {
-	s.Env.RepeatTask(scanPassivePeers, state.ProbeDelay)
+func (n *Nylon) initPassiveClient() error {
+	n.RepeatTask(func() error {
+		return scanPassivePeers(n)
+	}, n.ProbeDelay)
 	return nil
 }
 
-func scanPassivePeers(s *state.State) error {
-	n := Get[*Nylon](s)
-	r := Get[*NylonRouter](s)
-	for _, peer := range n.Device.GetPeers() {
-		nid := s.FindNodeBy(state.NyPublicKey(peer.GetPublicKey()))
+func scanPassivePeers(n *Nylon) error {
+	// A node can have a peer on each transport. Use the most recent packet from any of them.
+	lastRX := make(map[state.NodeId]time.Time)
+	for _, stat := range n.transportPeers() {
+		n.setPeerReceived(stat.Peer, stat.LastReceived)
+		key, valid := peerPublicKey(stat.Peer)
+		if !valid {
+			continue
+		}
+		nid := n.FindNodeBy(key)
+		if nid == nil {
+			continue
+		}
+		if last, seen := lastRX[*nid]; !seen || stat.LastReceived.After(last) {
+			lastRX[*nid] = stat.LastReceived
+		}
+	}
 
-		if nid != nil {
-			// check if we are the only node that is advertising this passive client, if so, we can apply the following optimization
-			// As we are the only node advertising the client, we can permanently hold the route (with a very high metric), and not expire it
-			// This enables our passive client to be reachable even if it does not send any traffic for a long time (e.g. mobile device going to sleep)
-			// If this device switches to another nylon node, that node will start advertising the client, and we will stop holding the route
+	n.publishLinks()
 
-			hasOtherAdvertisers := false
-			ncfg := s.GetNode(*nid)
-			for _, prefix := range ncfg.Prefixes {
-				for _, neigh := range s.Neighbours {
-					for _, route := range neigh.Routes {
-						if route.Prefix == prefix.GetPrefix() && route.NodeId != s.Id && route.FD.Metric != state.INF {
-							hasOtherAdvertisers = true
-							goto foundAdvertiser
-						}
-					}
-				}
-			}
-		foundAdvertiser:
+	for _, nid := range slices.Sorted(maps.Keys(lastRX)) {
+		if !n.IsClient(nid) {
+			continue
+		}
+		// check if we are the only node that is advertising this passive client, if so, we can apply the following optimization
+		// As we are the only node advertising the client, we can permanently hold the route (with a very high metric), and not expire it
+		// This enables our passive client to be reachable even if it does not send any traffic for a long time (e.g. mobile device going to sleep)
+		// If this device switches to another nylon node, that node will start advertising the client, and we will stop holding the route
 
-			// TODO: we could make this expire after a longer period of time, like 24h. However, this would require our passive client to wait for the full route propagation time after 24 hours. (Might cause unexpected interruptions)
-
-			recentlyUpdated := time.Now().Sub(peer.LastReceivedPacket()) < state.ClientDeadThreshold
-			if s.IsClient(*nid) {
-				// we have a passive client
-				for _, newPrefix := range ncfg.Prefixes {
-					recentlyAdvertised := r.hasRecentlyAdvertised(newPrefix.GetPrefix())
-					if recentlyUpdated || !hasOtherAdvertisers && recentlyAdvertised {
-						r.updatePassiveClient(s, newPrefix, *nid, !recentlyUpdated)
+		hasOtherAdvertisers := false
+		ncfg := n.GetNode(nid)
+		for _, prefix := range ncfg.Prefixes {
+			for _, neigh := range n.RouterState.Neighbours {
+				for _, route := range neigh.Routes {
+					if route.Prefix == prefix.GetPrefix() && route.NodeId != n.LocalCfg.Id && route.FD.Metric != state.INF {
+						hasOtherAdvertisers = true
+						goto foundAdvertiser
 					}
 				}
 			}
 		}
+	foundAdvertiser:
+
+		// TODO: we could make this expire after a longer period of time, like 24h. However, this would require our passive client to wait for the full route propagation time after 24 hours. (Might cause unexpected interruptions)
+
+		recentlyUpdated := time.Since(lastRX[nid]) < n.ClientDeadThreshold
+		for _, newPrefix := range ncfg.Prefixes {
+			recentlyAdvertised := n.hasRecentlyAdvertised(newPrefix.GetPrefix())
+			if recentlyUpdated || !hasOtherAdvertisers && recentlyAdvertised {
+				n.updatePassiveClient(newPrefix, nid, !recentlyUpdated)
+			}
+		}
 	}
 	return nil
+}
+
+// passiveClientRoamed forwards to a client through the transport it now uses.
+// Clients have no link health, so their links are ranked by recent traffic.
+func (n *Nylon) passiveClientRoamed(peer polyamide.Peer) {
+	n.setPeerReceived(peer, time.Now())
+	n.publishLinks()
+}
+
+// setPeerReceived records when peer last received a packet, ignoring older times.
+func (n *Nylon) setPeerReceived(peer polyamide.Peer, at time.Time) {
+	if n.peerReceived == nil {
+		n.peerReceived = make(map[polyamide.Peer]time.Time)
+	}
+	if at.After(n.peerReceived[peer]) {
+		n.peerReceived[peer] = at
+	}
 }

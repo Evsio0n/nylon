@@ -1,53 +1,52 @@
 package core
 
 import (
-	"fmt"
 	"net/netip"
+	"runtime"
+	"slices"
+	"time"
 
-	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/gaissmai/bart"
+	"go4.org/netipx"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
-	//"errors"
+	"github.com/encodeous/nylon/log"
 	"github.com/encodeous/nylon/protocol"
 	"github.com/encodeous/nylon/state"
 	"github.com/jellydator/ttlcache/v3"
-	//"slices"
-	"time"
 )
 
-type NylonRouter struct {
-	*state.State
-	LastStarvationRequest time.Time
-	IO                    map[state.NodeId]*IOPending
-	// ForwardTable contains the full routing table
-	ForwardTable bart.Table[RouteTableEntry]
-	// ExitTable contains only routes to services hosted on this node
-	ExitTable bart.Table[RouteTableEntry]
-}
-
 type RouteTableEntry struct {
-	Nh   state.NodeId
-	Peer *device.Peer
+	Nh        state.NodeId
+	Blackhole bool
 }
 
-func (r *NylonRouter) GetNeighIO(neigh state.NodeId) *IOPending {
-	nio, ok := r.IO[neigh]
+type ForwardingTables struct {
+	// Forward contains the full routing table.
+	Forward *bart.Table[RouteTableEntry]
+	// Exit contains only routes to services hosted on this node.
+	Exit  *bart.Table[RouteTableEntry]
+	Links map[state.NodeId][]Link
+}
+
+func (n *Nylon) GetNeighIO(neigh state.NodeId) *IOPending {
+	nio, ok := n.router.IO[neigh]
 	if !ok {
 		nio = &IOPending{
 			SeqnoReq:   make(map[state.Source]state.Pair[uint16, uint8]),
-			SeqnoDedup: ttlcache.New[state.Source, uint16](ttlcache.WithTTL[state.Source, uint16](state.SeqnoDedupTTL), ttlcache.WithDisableTouchOnHit[state.Source, uint16]()),
+			SeqnoDedup: ttlcache.New[state.Source, uint16](ttlcache.WithTTL[state.Source, uint16](n.SeqnoDedupTTL), ttlcache.WithDisableTouchOnHit[state.Source, uint16]()),
 			Acks:       make(map[netip.Prefix]struct{}),
 			Updates:    make(map[netip.Prefix]*protocol.Ny_Update),
 		}
-		r.IO[neigh] = nio
+		n.router.IO[neigh] = nio
 	}
-	r.IO[neigh] = nio
+	n.router.IO[neigh] = nio
 	return nio
 }
 
-func (r *NylonRouter) SendRouteUpdate(neigh state.NodeId, advRoute state.PubRoute) {
-	nio := r.GetNeighIO(neigh)
+func (n *Nylon) SendRouteUpdate(neigh state.NodeId, advRoute state.PubRoute) {
+	nio := n.GetNeighIO(neigh)
 	prefix, _ := advRoute.Prefix.MarshalBinary()
 	nio.Updates[advRoute.Prefix] = &protocol.Ny_Update{
 		RouterId: string(advRoute.NodeId),
@@ -57,77 +56,86 @@ func (r *NylonRouter) SendRouteUpdate(neigh state.NodeId, advRoute state.PubRout
 	}
 }
 
-func (r *NylonRouter) SendAckRetract(neigh state.NodeId, prefix netip.Prefix) {
-	nio := r.GetNeighIO(neigh)
+func (n *Nylon) SendAckRetract(neigh state.NodeId, prefix netip.Prefix) {
+	nio := n.GetNeighIO(neigh)
 	nio.Acks[prefix] = struct{}{}
 }
 
-func (r *NylonRouter) BroadcastSendRouteUpdate(advRoute state.PubRoute) {
-	for neigh := range r.IO {
-		r.SendRouteUpdate(neigh, advRoute)
+func (n *Nylon) BroadcastSendRouteUpdate(advRoute state.PubRoute) {
+	for _, neigh := range n.RouterState.Neighbours {
+		n.SendRouteUpdate(neigh.Id, advRoute)
 	}
 }
 
-func (r *NylonRouter) RequestSeqno(neigh state.NodeId, src state.Source, seqno uint16, hopCnt uint8) {
-	nio := r.GetNeighIO(neigh)
+func (n *Nylon) RequestSeqno(neigh state.NodeId, src state.Source, seqno uint16, hopCnt uint8) {
+	nio := n.GetNeighIO(neigh)
 	old := nio.SeqnoDedup.Get(src)
-	maxSeq := seqno
-	if old != nil {
-		maxSeq = max(seqno, old.Value())
-		if SeqnoGe(old.Value(), seqno) {
-			return // we have already sent such a request before
-		}
+	if old != nil && SeqnoGe(old.Value(), seqno) {
+		return // we have already sent such a request before
 	}
-	nio.SeqnoDedup.Set(src, maxSeq, ttlcache.DefaultTTL)
-	req, ok := nio.SeqnoReq[src]
-	if !ok || seqno < req.V1 {
-		req = state.Pair[uint16, uint8]{V1: seqno, V2: hopCnt}
-	} else {
-		if hopCnt > req.V2 {
-			req.V2 = hopCnt
-		}
-	}
-	nio.SeqnoReq[src] = req
+	// seqno is newer modulo 2^16 than anything requested so far
+	nio.SeqnoDedup.Set(src, seqno, ttlcache.DefaultTTL)
+	nio.SeqnoReq[src] = state.Pair[uint16, uint8]{V1: seqno, V2: hopCnt}
 }
 
-func (r *NylonRouter) BroadcastRequestSeqno(src state.Source, seqno uint16, hopCnt uint8) {
-	for neigh := range r.IO {
-		r.RequestSeqno(neigh, src, seqno, hopCnt)
+func (n *Nylon) BroadcastRequestSeqno(src state.Source, seqno uint16, hopCnt uint8) {
+	for _, neigh := range n.RouterState.Neighbours {
+		n.RequestSeqno(neigh.Id, src, seqno, hopCnt)
 	}
 }
 
-func (r *NylonRouter) Log(event RouterEvent, desc string, args ...any) {
-	if event == NoEpToNeighbour {
+func (n *Nylon) RouterEvent(event string, desc string, args ...any) {
+	if event == log.EventNoEndpointToNeigh {
 		return // ignored
 	}
-	r.Env.Log.Debug(fmt.Sprintf("%s %s", event.String(), desc), args...)
+	n.router.log.Debug(desc, append([]any{"event", event}, args...)...)
 }
 
-func (r *NylonRouter) UpdateNeighbour(neigh state.NodeId) {
-	PushFullTable(r.RouterState, r, neigh)
+func (n *Nylon) UpdateNeighbour(neigh state.NodeId) {
+	PushFullTable(n.RouterState, n, neigh)
 }
 
-func (r *NylonRouter) TableInsertRoute(prefix netip.Prefix, route state.SelRoute) {
-	n := Get[*Nylon](r.State)
+func (n *Nylon) TableInsertRoute(prefix netip.Prefix, route state.SelRoute) {
 	nh := route.Nh
-	peer := n.Device.LookupPeer(device.NoisePublicKey(r.GetNode(nh).PubKey))
-	r.ForwardTable.Insert(prefix, RouteTableEntry{
-		Nh:   nh,
-		Peer: peer,
+	tables := n.router.Tables.Load()
+	nf := tables.Forward.Clone()
+	ne := tables.Exit.Clone()
+	if route.Metric == state.INF {
+		nf.Insert(prefix, RouteTableEntry{
+			Nh:        nh,
+			Blackhole: true,
+		})
+		ne.Delete(prefix)
+		n.router.Tables.Store(&ForwardingTables{Forward: nf, Exit: ne, Links: n.forwardingLinks()})
+		return
+	}
+	nf.Insert(prefix, RouteTableEntry{
+		Nh: nh,
 	})
-	if route.Nh == r.Id {
-		r.ExitTable.Insert(prefix, RouteTableEntry{
-			Nh:   nh,
-			Peer: peer,
+	if route.Nh == n.LocalCfg.Id {
+		ne.Insert(prefix, RouteTableEntry{
+			Nh: nh,
 		})
 	} else {
-		r.ExitTable.Delete(prefix)
+		ne.Delete(prefix)
 	}
+	n.router.Tables.Store(&ForwardingTables{Forward: nf, Exit: ne, Links: n.forwardingLinks()})
 }
 
-func (r *NylonRouter) TableDeleteRoute(prefix netip.Prefix) {
-	r.ForwardTable.Delete(prefix)
-	r.ExitTable.Delete(prefix)
+func (n *Nylon) TableDeleteRoute(prefix netip.Prefix) {
+	tables := n.router.Tables.Load()
+	nf := tables.Forward.Clone()
+	ne := tables.Exit.Clone()
+	nf.Delete(prefix)
+	ne.Delete(prefix)
+	n.router.Tables.Store(&ForwardingTables{Forward: nf, Exit: ne, Links: n.forwardingLinks()})
+}
+
+func (n *Nylon) publishLinks() {
+	tables := n.router.Tables.Load()
+	if tables != nil {
+		n.router.Tables.Store(&ForwardingTables{Forward: tables.Forward, Exit: tables.Exit, Links: n.forwardingLinks()})
+	}
 }
 
 type IOPending struct {
@@ -138,101 +146,114 @@ type IOPending struct {
 	Updates    map[netip.Prefix]*protocol.Ny_Update
 }
 
-func (r *NylonRouter) Cleanup(s *state.State) error {
-	r.State = nil
-	r.IO = nil
+func (n *Nylon) CleanupRouter() error {
+	n.router.log = nil
+	n.router.IO = nil
 	return nil
 }
 
-func (r *NylonRouter) GcRouter(s *state.State) error {
-	RunGC(s.RouterState, r)
-	for id, _ := range r.IO {
-		if s.GetNeighbour(id) == nil {
-			delete(r.IO, id)
+func (n *Nylon) GcRouter() error {
+	RunGC(n.RouterState, n)
+	for id, _ := range n.router.IO {
+		if n.RouterState.GetNeighbour(id) == nil {
+			delete(n.router.IO, id)
 			continue
 		}
 	}
-	for _, nio := range r.IO {
+	for _, nio := range n.router.IO {
 		nio.SeqnoDedup.DeleteExpired()
 	}
 	return nil
 }
 
-func (r *NylonRouter) Init(s *state.State) error {
-	s.Log.Debug("init router")
-	r.State = s
-	r.IO = make(map[state.NodeId]*IOPending)
-	r.ForwardTable = bart.Table[RouteTableEntry]{}
-	s.RouterState = &state.RouterState{
-		Id:         s.Env.LocalCfg.Id,
-		SelfSeqno:  make(map[netip.Prefix]uint16),
-		Routes:     make(map[netip.Prefix]state.SelRoute),
-		Sources:    make(map[state.Source]state.FD),
-		Neighbours: make([]*state.Neighbour, 0),
-		Advertised: make(map[netip.Prefix]state.Advertisement),
+func (n *Nylon) InitRouter() error {
+	n.router.log = n.Log.With("module", log.ScopeRouter)
+	n.router.log.Debug("init router")
+	n.router.IO = make(map[state.NodeId]*IOPending)
+	n.router.Tables.Store(&ForwardingTables{
+		Forward: new(bart.Table[RouteTableEntry]),
+		Exit:    new(bart.Table[RouteTableEntry]),
+	})
+	n.RouterState = &state.RouterState{
+		RouterTunables: &n.RouterTunables,
+		Id:             n.LocalCfg.Id,
+		SelfSeqno:      make(map[netip.Prefix]uint16),
+		Routes:         make(map[netip.Prefix]state.SelRoute),
+		Sources:        make(map[state.Source]state.FD),
+		Neighbours:     make([]*state.Neighbour, 0),
+		Advertised:     make(map[netip.Prefix]state.Advertisement),
 	}
-	maxTime := time.Unix(1<<63-62135596801, 999999999)
-	for _, prefix := range s.Env.GetRouter(s.Id).Prefixes {
-		s.RouterState.Advertised[prefix.GetPrefix()] = state.Advertisement{
-			NodeId:        s.Id,
-			Expiry:        maxTime,
-			IsPassiveHold: false,
-			MetricFn:      prefix.GetMetric,
-		}
-	}
+	n.router.log.Debug("schedule router tasks")
 
-	s.Log.Debug("schedule router tasks")
-
-	s.Env.RepeatTask(func(s *state.State) error {
-		FullTableUpdate(s.RouterState, r)
+	n.RepeatTask(func() error {
+		FullTableUpdate(n.RouterState, n)
 		return nil
-	}, state.RouteUpdateDelay)
-	s.Env.RepeatTask(func(s *state.State) error {
-		SolveStarvation(s.RouterState, r)
+	}, n.RouteUpdateDelay)
+	n.RepeatTask(func() error {
+		SolveStarvation(n.RouterState, n)
 		return nil
-	}, state.StarvationDelay)
+	}, n.StarvationDelay)
 
-	s.Env.RepeatTask(flushIO, state.NeighbourIOFlushDelay)
+	n.RepeatTask(func() error {
+		return n.flushIO()
+	}, n.NeighbourIOFlushDelay)
 	return nil
 }
 
-// ComputeSysRouteTable computes the local OS capture routes. Exit defaults are
-// local capture policy only; they are never advertised through Babel.
-func (r *NylonRouter) ComputeSysRouteTable() []netip.Prefix {
+// ComputeSysRouteTable computes: computed = prefixes - (((n.CentralCfg.ExcludeIPs U selected self prefixes) - n.LocalCfg.UnexcludeIPs) U n.LocalCfg.ExcludeIPs)
+func (n *Nylon) ComputeSysRouteTable() []netip.Prefix {
 	prefixes := make([]netip.Prefix, 0)
-	selectedSelf := make(map[netip.Prefix]struct{})
-
-	for entry, v := range r.Routes {
+	selectedSelf := make([]netip.Prefix, 0)
+	for entry, v := range n.RouterState.Routes {
 		prefixes = append(prefixes, entry)
-		if v.Nh == r.Id {
-			selectedSelf[entry] = struct{}{}
+		if v.Nh == n.LocalCfg.Id {
+			selectedSelf = append(selectedSelf, entry)
 		}
 	}
 
-	defaultExcludes := append([]netip.Prefix{}, r.CentralCfg.ExcludeIPs...)
-	defaultExcludes = append(defaultExcludes, state.DefaultLocalIPv4Excludes()...)
-	for p := range selectedSelf {
-		defaultExcludes = append(defaultExcludes, p)
+	excludes := netipx.IPSetBuilder{}
+	if n.ExitNode != "" {
+		prefixes = append(prefixes, netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0"))
+		excludes.AddSet(state.MakeSet(state.DefaultLocalExcludes()))
 	}
-	exclude := append(state.SubtractPrefix(defaultExcludes, r.LocalCfg.UnexcludeIPs), r.LocalCfg.ExcludeIPs...)
-	routes := state.SubtractPrefix(prefixes, exclude)
+	excludes.AddSet(state.MakeSet(n.CentralCfg.ExcludeIPs))
+	excludes.AddSet(state.MakeSet(selectedSelf))
+	excludes.RemoveSet(state.MakeSet(n.LocalCfg.UnexcludeIPs))
+	excludes.AddSet(state.MakeSet(n.LocalCfg.ExcludeIPs))
 
-	if r.LocalCfg.ExitNode != "" {
-		exitDefaults := []netip.Prefix{
-			netip.MustParsePrefix("0.0.0.0/0"),
-			netip.MustParsePrefix("::/0"),
-		}
-		routes = append(routes, state.SubtractPrefix(exitDefaults, exclude)...)
-	}
-
-	return state.CoalescePrefix(routes)
+	res, _ := excludes.IPSet()
+	return systemRoutePrefixes(prefixes, res, runtime.GOOS)
 }
 
-func (r *NylonRouter) updatePassiveClient(s *state.State, prefix state.PrefixHealthWrapper, node state.NodeId, passiveHold bool) {
+// systemRoutePrefixes subtracts exclusions before routes are reconciled.
+// Windows keeps each selected prefix separate: merging adjacent host routes
+// creates on-link subnets whose upper address Windows treats as broadcast.
+func systemRoutePrefixes(prefixes []netip.Prefix, excluded *netipx.IPSet, goos string) []netip.Prefix {
+	if goos != "windows" {
+		included := netipx.IPSetBuilder{}
+		included.AddSet(state.MakeSet(prefixes))
+		included.RemoveSet(excluded)
+		set, _ := included.IPSet()
+		return set.Prefixes()
+	}
+
+	result := make([]netip.Prefix, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		included := netipx.IPSetBuilder{}
+		included.AddPrefix(prefix)
+		included.RemoveSet(excluded)
+		set, _ := included.IPSet()
+		result = append(result, set.Prefixes()...)
+	}
+	slices.SortFunc(result, func(a, b netip.Prefix) int { return a.Compare(b) })
+	return slices.Compact(result)
+}
+
+func (n *Nylon) updatePassiveClient(prefix state.PrefixHealthWrapper, node state.NodeId, passiveHold bool) {
 	// inserts an artificial route into the table
 
 	hasPassiveHold := false
-	old, ok := s.RouterState.Advertised[prefix.GetPrefix()]
+	old, ok := n.RouterState.Advertised[prefix.GetPrefix()]
 	if ok && old.NodeId == node {
 		hasPassiveHold = old.IsPassiveHold
 	}
@@ -240,72 +261,76 @@ func (r *NylonRouter) updatePassiveClient(s *state.State, prefix state.PrefixHea
 	if passiveHold && !hasPassiveHold {
 		// the first time we enter passive hold, we should increment the seqno to prevent other nodes from switching away from the route
 		// this reduces a lot of route flapping when the client wakes up, sends some traffic and then goes back to sleep
-		r.SetSeqno(prefix.GetPrefix(), s.RouterState.GetSeqno(prefix.GetPrefix())+1)
+		n.RouterState.SetSeqno(prefix.GetPrefix(), n.RouterState.GetSeqno(prefix.GetPrefix())+1)
 	}
 
-	prefix.Start(s.Log)
-	s.Advertised[prefix.GetPrefix()] = state.Advertisement{
+	metric, ok := prefix.StaticMetric()
+	if !ok {
+		return
+	}
+	n.RouterState.Advertised[prefix.GetPrefix()] = state.Advertisement{
 		NodeId:        node,
-		Expiry:        time.Now().Add(state.ClientKeepaliveInterval),
+		Expiry:        time.Now().Add(n.ClientKeepaliveInterval),
 		IsPassiveHold: passiveHold,
-		MetricFn:      prefix.GetMetric,
+		MetricFn: func() uint32 {
+			return metric
+		},
 		ExpiryFn: func() {
-			prefix.Stop()
+			// we didn't start the prefix monitoring
 		},
 	}
 }
 
-func (r *NylonRouter) hasRecentlyAdvertised(prefix netip.Prefix) bool {
-	adv, ok := r.RouterState.Advertised[prefix]
+func (n *Nylon) hasRecentlyAdvertised(prefix netip.Prefix) bool {
+	adv, ok := n.RouterState.Advertised[prefix]
 	if !ok {
 		return false
 	}
 	return time.Now().Before(adv.Expiry)
 }
 
-func checkNeigh(s *state.State, id state.NodeId) bool {
-	for _, n := range s.Neighbours {
-		if n.Id == id {
+func (n *Nylon) checkNeigh(id state.NodeId) bool {
+	for _, node := range n.RouterState.Neighbours {
+		if node.Id == id {
 			return true
 		}
 	}
-	s.Log.Warn("received packet from unknown neighbour", "from", id)
+	n.router.log.Warn("received packet from unknown neighbour", "from", id)
 	return false
 }
 
-func checkPrefix(s *state.State, prefix netip.Prefix) bool {
-	for _, p := range s.GetPrefixes() {
+func (n *Nylon) checkPrefix(prefix netip.Prefix) bool {
+	for _, p := range n.GetPrefixes() {
 		if p == prefix {
 			return true
 		}
 	}
-	s.Log.Warn("received packet for unknown prefix", "prefix", prefix)
+	n.router.log.Warn("received packet for unknown prefix", "prefix", prefix)
 	return false
 }
 
-func checkNode(s *state.State, id state.NodeId) bool {
-	ncfg := s.TryGetNode(id)
+func (n *Nylon) checkNode(id state.NodeId) bool {
+	ncfg := n.TryGetNode(id)
 	if ncfg == nil {
-		s.Log.Warn("received packet from unknown node", "from", id)
+		n.router.log.Warn("received packet from unknown node", "from", id)
 	}
 	return ncfg != nil
 }
 
 // packet handlers
-func routerHandleRouteUpdate(s *state.State, node state.NodeId, update *protocol.Ny_Update) error {
-	r := Get[*NylonRouter](s)
+func (n *Nylon) routerHandleRouteUpdate(node state.NodeId, update *protocol.Ny_Update) error {
 	prefix := netip.Prefix{}
 	err := prefix.UnmarshalBinary(update.Prefix)
 	if err != nil {
-		s.Log.Warn("received update with invalid prefix", "prefix", update.Prefix, "err", err)
+		n.router.log.Warn("received update with invalid prefix", "prefix", update.Prefix, "err", err)
 		return nil
 	}
-	if !checkNeigh(s, node) ||
-		!checkPrefix(s, prefix) ||
-		!checkNode(s, state.NodeId(update.RouterId)) {
+	if !n.checkNeigh(node) ||
+		!n.checkPrefix(prefix) ||
+		!n.checkNode(state.NodeId(update.RouterId)) {
 		return nil
 	}
-	HandleNeighbourUpdate(s.RouterState, r, node, state.PubRoute{
+	HandleNeighbourUpdate(n.RouterState, n, node, state.PubRoute{
 		Source: state.Source{
 			NodeId: state.NodeId(update.RouterId),
 			Prefix: prefix,
@@ -315,62 +340,74 @@ func routerHandleRouteUpdate(s *state.State, node state.NodeId, update *protocol
 			Metric: update.Metric,
 		},
 	})
+	ComputeRoutes(n.RouterState, n)
 	return nil
 }
 
-func routerHandleAckRetract(s *state.State, neigh state.NodeId, update *protocol.Ny_AckRetract) error {
-	r := Get[*NylonRouter](s)
+func (n *Nylon) routerHandleAckRetract(neigh state.NodeId, update *protocol.Ny_AckRetract) error {
 	prefix := netip.Prefix{}
 	err := prefix.UnmarshalBinary(update.Prefix)
 	if err != nil {
-		s.Log.Warn("received ack retract with invalid prefix", "prefix", update.Prefix, "err", err)
+		n.router.log.Warn("received ack retract with invalid prefix", "prefix", update.Prefix, "err", err)
 		return nil
 	}
-	if !checkPrefix(s, prefix) ||
-		!checkNeigh(s, neigh) {
+	if !n.checkPrefix(prefix) ||
+		!n.checkNeigh(neigh) {
 		return nil
 	}
-	HandleAckRetract(s.RouterState, r, neigh, prefix)
+	HandleAckRetract(n.RouterState, n, neigh, prefix)
 	return nil
 }
 
-func routerHandleSeqnoRequest(s *state.State, neigh state.NodeId, pkt *protocol.Ny_SeqnoRequest) error {
-	r := Get[*NylonRouter](s)
+func (n *Nylon) routerHandleSeqnoRequest(neigh state.NodeId, pkt *protocol.Ny_SeqnoRequest) error {
 	prefix := netip.Prefix{}
 	err := prefix.UnmarshalBinary(pkt.Prefix)
 	if err != nil {
-		s.Log.Warn("received seqno request with invalid prefix", "prefix", pkt.Prefix, "err", err)
+		n.router.log.Warn("received seqno request with invalid prefix", "prefix", pkt.Prefix, "err", err)
 		return nil
 	}
-	if !checkNeigh(s, neigh) ||
-		!checkPrefix(s, prefix) ||
-		!checkNode(s, state.NodeId(pkt.RouterId)) {
+	if !n.checkNeigh(neigh) ||
+		!n.checkPrefix(prefix) ||
+		!n.checkNode(state.NodeId(pkt.RouterId)) {
 		return nil
 	}
-	HandleSeqnoRequest(s.RouterState, r, neigh, state.Source{
+	HandleSeqnoRequest(n.RouterState, n, neigh, state.Source{
 		NodeId: state.NodeId(pkt.RouterId),
 		Prefix: prefix,
 	}, uint16(pkt.Seqno), uint8(pkt.HopCount))
 	return nil
 }
 
-func flushIO(s *state.State) error {
-	n := Get[*Nylon](s)
-	r := Get[*NylonRouter](s)
-	for _, neigh := range s.Neighbours {
+// bundleEntrySize includes the field tag and length prefix of a repeated TransportBundle entry.
+func bundleEntrySize(m *protocol.Ny) int {
+	size := proto.Size(m)
+	return protowire.SizeTag(1) + protowire.SizeBytes(size)
+}
+
+func (n *Nylon) flushIO() error {
+	for _, neigh := range n.RouterState.Neighbours {
 		// TODO, investigate effect of packet loss on control messages
 		best := neigh.BestEndpoint()
-		nio := r.GetNeighIO(neigh.Id)
+		nio := n.GetNeighIO(neigh.Id)
 		if nio == nil {
 			continue
 		}
 		if best != nil && best.IsActive() {
-			peer := n.Device.LookupPeer(device.NoisePublicKey(n.env.GetNode(neigh.Id).PubKey))
+			link, ok := n.bestLink(neigh.Id)
+			if !ok {
+				continue
+			}
+			// Bundles must fit both the path MTU and the transport's control capacity.
+			limit := n.SafeMTU
+			if capacity, err := link.Peer.Transport().ControlMTU(link.Peer, link.Endpoint); err == nil {
+				limit = min(limit, capacity)
+			}
 			for {
 				bundle := &protocol.TransportBundle{}
 				tLength := 0
 
 				// we can coalesce messages, but we need to make sure we don't fragment our UDP packet
+				// if a single proto message is somehow larger than SafeMTU, we still send it, but it will get fragmented
 
 				for seqR, _ := range nio.SeqnoReq {
 					prefixBytes, _ := seqR.Prefix.MarshalBinary()
@@ -382,33 +419,48 @@ func flushIO(s *state.State) error {
 							HopCount: uint32(nio.SeqnoReq[seqR].V2),
 						},
 					}}
-					if tLength+proto.Size(req) >= state.SafeMTU {
+					if tLength != 0 && tLength+bundleEntrySize(req) >= limit {
 						goto send
 					}
 					delete(nio.SeqnoReq, seqR)
 					bundle.Packets = append(bundle.Packets, req)
-					tLength += proto.Size(req)
+					tLength += bundleEntrySize(req)
 				}
 
 				for id, update := range nio.Updates {
 					req := &protocol.Ny{Type: &protocol.Ny_RouteOp{
 						RouteOp: update,
 					}}
-					if tLength+proto.Size(req) >= state.SafeMTU {
+					if tLength != 0 && tLength+bundleEntrySize(req) >= limit {
 						goto send
 					}
 					delete(nio.Updates, id)
 					bundle.Packets = append(bundle.Packets, req)
-					tLength += proto.Size(req)
+					tLength += bundleEntrySize(req)
+				}
+
+				for prefix := range nio.Acks {
+					prefixBytes, _ := prefix.MarshalBinary()
+					req := &protocol.Ny{Type: &protocol.Ny_AckRetractOp{
+						AckRetractOp: &protocol.Ny_AckRetract{
+							Prefix: prefixBytes,
+						},
+					}}
+					if tLength != 0 && tLength+bundleEntrySize(req) >= limit {
+						goto send
+					}
+					delete(nio.Acks, prefix)
+					bundle.Packets = append(bundle.Packets, req)
+					tLength += bundleEntrySize(req)
 				}
 
 				if tLength == 0 {
 					break
 				}
 			send:
-				err := n.SendNylonBundle(bundle, nil, peer)
-				if err != nil {
-					return err
+				// Control messages are best effort. A failed send must not stop the node.
+				if err := n.SendNylonBundle(bundle, link.Endpoint, link.Peer); err != nil {
+					n.Log.Debug("failed to send control bundle", "neighbour", neigh.Id, "err", err)
 				}
 			}
 		}

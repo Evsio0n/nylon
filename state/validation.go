@@ -2,26 +2,14 @@ package state
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
-	"os"
-	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 )
 
 var namePattern, _ = regexp.Compile("^[0-9a-z._/-]+$")
-
-func PathValidator(s string) error {
-	_, err := os.Stat(path.Dir(s))
-	if err != nil {
-		return err
-	}
-	_, err = filepath.Abs(s)
-	return err
-}
 
 func NameValidator(s string) error {
 	if !namePattern.MatchString(s) {
@@ -33,12 +21,7 @@ func NameValidator(s string) error {
 	return nil
 }
 
-func PortValidator(s string) error {
-	_, err := strconv.ParseUint(s, 10, 16)
-	return err
-}
-
-func NodeConfigValidator(node *LocalCfg) error {
+func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 	err := NameValidator(string(node.Id))
 	if err != nil {
 		return err
@@ -56,15 +39,6 @@ func NodeConfigValidator(node *LocalCfg) error {
 	if node.FragmentMTU != 0 && (node.FragmentMTU < MinMTU || node.FragmentMTU > MaxMTU) {
 		return fmt.Errorf("fragment_mtu must be between %d and %d", MinMTU, MaxMTU)
 	}
-	if node.Key == [32]byte{} {
-		return fmt.Errorf("private key must not be empty")
-	}
-	if node.InterfaceName != "" {
-		err = NameValidator(node.InterfaceName)
-		if err != nil {
-			return fmt.Errorf("interface name is invalid: %v", err)
-		}
-	}
 	if node.Dist != nil {
 		_, err := url.Parse(node.Dist.Url)
 		if err != nil {
@@ -77,6 +51,29 @@ func NodeConfigValidator(node *LocalCfg) error {
 	if node.ExitNode == node.Id {
 		return fmt.Errorf("node %s cannot use itself as exit_node", node.Id)
 	}
+	if node.NoTun && (node.AdvertiseExitNode || node.ExitNode != "") {
+		return fmt.Errorf("no_tun cannot be combined with exit mode")
+	}
+	if central != nil && node.ExitNode != "" && !central.IsRouter(node.ExitNode) {
+		return fmt.Errorf("exit_node %s must be a router", node.ExitNode)
+	}
+	if node.Key == [32]byte{} {
+		return fmt.Errorf("private key must not be empty")
+	}
+	if node.NoTun && node.UseSystemRouting {
+		return fmt.Errorf("no_tun cannot be used with use_system_routing")
+	}
+	if node.InterfaceName != "" {
+		err = NameValidator(node.InterfaceName)
+		if err != nil {
+			return fmt.Errorf("interface name is invalid: %v", err)
+		}
+	}
+	if node.ObservabilityAddr != "" {
+		if _, _, err := net.SplitHostPort(node.ObservabilityAddr); err != nil {
+			return fmt.Errorf("observability address must be a valid host:port: %v", err)
+		}
+	}
 	if len(node.DnsResolvers) != 0 {
 		for _, resolver := range node.DnsResolvers {
 			if _, err := netip.ParseAddrPort(resolver); err != nil {
@@ -88,6 +85,16 @@ func NodeConfigValidator(node *LocalCfg) error {
 	for _, p := range append(node.UnexcludeIPs, node.ExcludeIPs...) {
 		if !p.IsValid() {
 			return fmt.Errorf("invalid prefix %s", p)
+		}
+	}
+	// check that node is in central config
+	if central != nil {
+		centralNode := central.TryGetNode(node.Id)
+		if centralNode == nil {
+			return fmt.Errorf("node %s is not in central config", node.Id)
+		}
+		if node.NoTun && (len(centralNode.Addresses) != 0 || len(centralNode.Prefixes) != 0) {
+			return fmt.Errorf("no_tun node %s cannot advertise addresses or prefixes", node.Id)
 		}
 	}
 	return nil
@@ -105,8 +112,10 @@ func AddrToPrefix(addr netip.Addr) netip.Prefix {
 }
 
 func CentralConfigValidator(cfg *CentralCfg) error {
+	if cfg.PresharedKey != nil && *cfg.PresharedKey == (NyPresharedKey{}) {
+		return fmt.Errorf("preshared_key is all zeros; generate one with `nylon genpsk` or remove it")
+	}
 	nodes := make([]string, 0)
-	addressOwners := make(map[netip.Addr]NodeId)
 	for _, node := range cfg.Routers {
 		err := NameValidator(string(node.Id))
 		if err != nil {
@@ -115,13 +124,12 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 		if slices.Contains(nodes, string(node.Id)) {
 			return fmt.Errorf("duplicate router id %s", node.Id)
 		}
-		nodes = append(nodes, string(node.Id))
-		for _, addr := range node.Addresses {
-			if owner, ok := addressOwners[addr]; ok {
-				return fmt.Errorf("duplicate address %s used by router %s and node %s", addr, node.Id, owner)
+		for _, endpoint := range node.Endpoints {
+			if _, _, err := parseEndpoint(endpoint); err != nil {
+				return fmt.Errorf("router %s has invalid endpoint: %w", node.Id, err)
 			}
-			addressOwners[addr] = node.Id
 		}
+		nodes = append(nodes, string(node.Id))
 	}
 	for _, node := range cfg.Clients {
 		err := NameValidator(string(node.Id))
@@ -132,12 +140,6 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 			return fmt.Errorf("duplicate client id %s", node.Id)
 		}
 		nodes = append(nodes, string(node.Id))
-		for _, addr := range node.Addresses {
-			if owner, ok := addressOwners[addr]; ok {
-				return fmt.Errorf("duplicate address %s used by client %s and node %s", addr, node.Id, owner)
-			}
-			addressOwners[addr] = node.Id
-		}
 	}
 	_, err := ParseGraph(cfg.Graph, nodes)
 	if err != nil {
@@ -149,7 +151,7 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 		routerPrefixes := make(map[netip.Prefix]struct{})
 		for _, p := range router.Prefixes {
 			if _, ok := routerPrefixes[p.GetPrefix()]; ok {
-				return fmt.Errorf("router %s has duplicate prefix %s", router.Id, p)
+				return fmt.Errorf("router %s has duplicate prefix %s", router.Id, p.GetPrefix())
 			}
 			routerPrefixes[p.GetPrefix()] = struct{}{}
 		}
@@ -158,7 +160,7 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 				client := cfg.GetClient(peer)
 				for _, cp := range client.Prefixes {
 					if _, ok := routerPrefixes[cp.GetPrefix()]; ok {
-						return fmt.Errorf("router %s has duplicate prefix %s (provided by client %s)", router.Id, cp, client.Id)
+						return fmt.Errorf("router %s has duplicate prefix %s (provided by client %s)", router.Id, cp.GetPrefix(), client.Id)
 					}
 					routerPrefixes[cp.GetPrefix()] = struct{}{}
 				}
@@ -167,6 +169,9 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 	}
 
 	if cfg.Dist != nil {
+		if cfg.Dist.Key == (NyPublicKey{}) {
+			return fmt.Errorf("dist.key must not be empty")
+		}
 		// validate repos
 		for _, repo := range cfg.Dist.Repos {
 			_, err := url.Parse(repo)
@@ -216,6 +221,18 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 			}
 		default:
 			return fmt.Errorf("unknown prefix health type for prefix %s", p.GetPrefix())
+		}
+	}
+
+	// ensure that passive nodes only advertise static prefixes
+	for _, client := range cfg.Clients {
+		for _, prefix := range client.Prefixes {
+			switch prefix.PrefixHealth.(type) {
+			case *StaticPrefixHealth:
+				// ok
+			default:
+				return fmt.Errorf("passive clients may not advertise non-static prefixes")
+			}
 		}
 	}
 	return nil

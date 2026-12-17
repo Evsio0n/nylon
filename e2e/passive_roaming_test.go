@@ -11,15 +11,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/network"
 	"github.com/encodeous/nylon/state"
 	"github.com/goccy/go-yaml"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
 func TestPassiveRoaming(t *testing.T) {
+	t.Parallel()
 	h := NewHarness(t)
 	ctx := context.Background()
 
@@ -46,7 +47,7 @@ func TestPassiveRoaming(t *testing.T) {
 					PubKey:    pubKeys["node-1"],
 					Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.1")},
 				},
-				Endpoints: []*state.DynamicEndpoint{state.NewDynamicEndpoint(fmt.Sprintf("%s:51820", ip1))},
+				Endpoints: []string{fmt.Sprintf("%s:51820", ip1)},
 			},
 			{
 				NodeCfg: state.NodeCfg{
@@ -54,7 +55,7 @@ func TestPassiveRoaming(t *testing.T) {
 					PubKey:    pubKeys["node-2"],
 					Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.2")},
 				},
-				Endpoints: []*state.DynamicEndpoint{state.NewDynamicEndpoint(fmt.Sprintf("%s:51820", ip2))},
+				Endpoints: []string{fmt.Sprintf("%s:51820", ip2)},
 			},
 			{
 				NodeCfg: state.NodeCfg{
@@ -62,7 +63,7 @@ func TestPassiveRoaming(t *testing.T) {
 					PubKey:    pubKeys["node-3"],
 					Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.3")},
 				},
-				Endpoints: []*state.DynamicEndpoint{state.NewDynamicEndpoint(fmt.Sprintf("%s:51820", ip3))},
+				Endpoints: []string{fmt.Sprintf("%s:51820", ip3)},
 			},
 		},
 		Clients: []state.ClientCfg{
@@ -144,7 +145,7 @@ func TestPassiveRoaming(t *testing.T) {
 		EndpointSettingsModifier: func(m map[string]*network.EndpointSettings) {
 			if s, ok := m[h.Network.Name]; ok {
 				s.IPAMConfig = &network.EndpointIPAMConfig{
-					IPv4Address: clientContainerIP,
+					IPv4Address: netip.MustParseAddr(clientContainerIP),
 				}
 			}
 		},
