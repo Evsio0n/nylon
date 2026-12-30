@@ -4,12 +4,14 @@ Description=nylon mesh network
 Documentation=https://nylon.jq.ax
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 ExecStart=/usr/local/bin/nylon run -c /etc/nylon/central.yaml -n /etc/nylon/node.yaml
 WorkingDirectory=/etc/nylon
 Restart=on-failure
-RestartSec=5
+RestartSec=4s
 
 [Install]
 WantedBy=multi-user.target

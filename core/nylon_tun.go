@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/encodeous/nylon/polyamide"
 	"github.com/encodeous/polyamide-wireguard-go/tun"
@@ -23,6 +24,8 @@ func (n *Nylon) startTUNReader() {
 			reader.SetMTU(mtu)
 		}
 		router := n.newMeshRouter()
+		var droppedGSO uint64
+		var nextGSOLog time.Time
 		for n.Context.Err() == nil {
 			packets, readErr := reader.Read()
 			if len(packets) != 0 {
@@ -31,6 +34,16 @@ func (n *Nylon) startTUNReader() {
 				}
 			}
 			if readErr != nil {
+				// A malformed GSO frame was consumed, not a failed device.
+				// Valid packets earlier in the batch have already been routed.
+				if errors.Is(readErr, tun.ErrInvalidGSO) {
+					droppedGSO++
+					if now := time.Now(); !now.Before(nextGSOLog) {
+						n.Log.Warn("dropped invalid TUN GSO frame", "err", readErr, "dropped_total", droppedGSO)
+						nextGSOLog = now.Add(time.Minute)
+					}
+					continue
+				}
 				// Like upstream WireGuard, a read with too many segments only drops packets.
 				if errors.Is(readErr, tun.ErrTooManySegments) {
 					n.Log.Debug("dropped packets from multi-segment TUN read", "err", readErr)

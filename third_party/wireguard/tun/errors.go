@@ -6,6 +6,11 @@ import (
 )
 
 var (
+	// ErrInvalidGSO marks a consumed frame whose segmentation metadata is
+	// inconsistent. It is safe to discard this frame and read the next one.
+	// Device I/O errors and batch/buffer sizing use separate error paths.
+	ErrInvalidGSO = errors.New("invalid TUN GSO metadata")
+
 	// ErrTooManySegments is returned by Device.Read() when segmentation
 	// overflows the length of supplied buffers. This error should not cause
 	// reads to cease.

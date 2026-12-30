@@ -398,21 +398,28 @@ func handleVirtioRead(in []byte, bufs [][]byte, sizes []int, offset int) (int, e
 		return 1, nil
 	}
 	if hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_TCPV4 && hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_TCPV6 && hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_UDP_L4 {
-		return 0, fmt.Errorf("unsupported virtio GSO type: %d", hdr.gsoType)
+		return 0, fmt.Errorf("%w: unsupported virtio GSO type: %d", ErrInvalidGSO, hdr.gsoType)
 	}
 
+	if len(in) == 0 {
+		return 0, fmt.Errorf("%w: missing IP header", ErrInvalidGSO)
+	}
 	ipVersion := in[0] >> 4
-	switch ipVersion {
-	case 4:
-		if hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_TCPV4 && hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_UDP_L4 {
-			return 0, fmt.Errorf("ip header version: %d, GSO type: %d", ipVersion, hdr.gsoType)
+	if ipVersion != 4 && ipVersion != 6 {
+		return 0, fmt.Errorf("%w: invalid IP version: %d", ErrInvalidGSO, ipVersion)
+	}
+	if (ipVersion == 4 && hdr.gsoType == unix.VIRTIO_NET_HDR_GSO_TCPV6) ||
+		(ipVersion == 6 && hdr.gsoType == unix.VIRTIO_NET_HDR_GSO_TCPV4) {
+		// Never reinterpret inconsistent headers as a different offload mode.
+		// Log only numeric metadata, not addresses or payload.
+		proto := -1
+		if ipVersion == 4 && len(in) >= 20 {
+			proto = int(in[9])
+		} else if ipVersion == 6 && len(in) >= 40 {
+			proto = int(in[6])
 		}
-	case 6:
-		if hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_TCPV6 && hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_UDP_L4 {
-			return 0, fmt.Errorf("ip header version: %d, GSO type: %d", ipVersion, hdr.gsoType)
-		}
-	default:
-		return 0, fmt.Errorf("invalid ip header version: %d", ipVersion)
+		return 0, fmt.Errorf("%w: ip header version: %d, GSO type: %d, next protocol: %d, csumStart: %d, gsoSize: %d, length: %d",
+			ErrInvalidGSO, ipVersion, hdr.gsoType, proto, hdr.csumStart, hdr.gsoSize, len(in))
 	}
 
 	// Don't trust hdr.hdrLen from the kernel as it can be equal to the length
@@ -422,30 +429,33 @@ func handleVirtioRead(in []byte, bufs [][]byte, sizes []int, offset int) (int, e
 	if hdr.gsoType == unix.VIRTIO_NET_HDR_GSO_UDP_L4 {
 		hdr.hdrLen = hdr.csumStart + 8
 	} else {
-		if len(in) <= int(hdr.csumStart+12) {
-			return 0, errors.New("packet is too short")
+		if len(in) <= int(hdr.csumStart)+12 {
+			return 0, fmt.Errorf("%w: packet is too short", ErrInvalidGSO)
 		}
 
 		tcpHLen := uint16(in[hdr.csumStart+12] >> 4 * 4)
 		if tcpHLen < 20 || tcpHLen > 60 {
 			// A TCP header must be between 20 and 60 bytes in length.
-			return 0, fmt.Errorf("tcp header len is invalid: %d", tcpHLen)
+			return 0, fmt.Errorf("%w: tcp header len is invalid: %d", ErrInvalidGSO, tcpHLen)
 		}
 		hdr.hdrLen = hdr.csumStart + tcpHLen
 	}
 
 	if len(in) < int(hdr.hdrLen) {
-		return 0, fmt.Errorf("length of packet (%d) < virtioNetHdr.hdrLen (%d)", len(in), hdr.hdrLen)
+		return 0, fmt.Errorf("%w: length of packet (%d) < virtioNetHdr.hdrLen (%d)", ErrInvalidGSO, len(in), hdr.hdrLen)
 	}
 
 	if hdr.hdrLen < hdr.csumStart {
-		return 0, fmt.Errorf("virtioNetHdr.hdrLen (%d) < virtioNetHdr.csumStart (%d)", hdr.hdrLen, hdr.csumStart)
+		return 0, fmt.Errorf("%w: virtioNetHdr.hdrLen (%d) < virtioNetHdr.csumStart (%d)", ErrInvalidGSO, hdr.hdrLen, hdr.csumStart)
 	}
-	cSumAt := int(hdr.csumStart + hdr.csumOffset)
+	cSumAt := int(hdr.csumStart) + int(hdr.csumOffset)
 	if cSumAt+1 >= len(in) {
-		return 0, fmt.Errorf("end of checksum offset (%d) exceeds packet length (%d)", cSumAt+1, len(in))
+		return 0, fmt.Errorf("%w: end of checksum offset (%d) exceeds packet length (%d)", ErrInvalidGSO, cSumAt+1, len(in))
 	}
 
+	if hdr.gsoSize == 0 {
+		return 0, fmt.Errorf("%w: zero segment size", ErrInvalidGSO)
+	}
 	return gsoSplit(in, hdr, bufs, sizes, offset, ipVersion == 6)
 }
 
